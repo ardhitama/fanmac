@@ -2,6 +2,11 @@
 
 All notable changes to FanMac will be documented in this file.
 
+## [1.0.5] - 2026-12-14
+
+### Fixes
+- **Reliable menu bar toggle**: switched the popover from `.transient` + `leftMouseUp` to `.applicationDefined` + `leftMouseDown` with synchronous close and explicit outside-click, Escape, and app-deactivation monitors. Clicking the menu bar icon now behaves as an immediate, deterministic open/close toggle without AppKit auto-dismissing on mouse-down and reopening on mouse-up.
+
 ## [1.0.4] - 2026-12-14
 
 ### Fixes

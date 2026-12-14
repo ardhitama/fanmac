@@ -118,7 +118,7 @@ final class MenuBarMenuTests: XCTestCase {
         bar.contentView!.addSubview(item)
 
         let popover = MenuBarPopover(anchor: item)
-        popover.popover.animates = false
+        popover.mouseLocation = { .zero }
         defer {
             popover.closeImmediately()
             bar.close()
@@ -126,48 +126,48 @@ final class MenuBarMenuTests: XCTestCase {
         }
 
         let onItem = bar.convertToScreen(item.convert(item.bounds, to: nil))
+        var nextEventNumber = 10
 
         func clickItem() {
-            popover.pressedInAnotherApp(at: NSPoint(x: onItem.midX, y: onItem.midY))
-            dispatchEvents(for: 0.15)
-            popover.toggle {
+            let ev = nextEventNumber
+            nextEventNumber += 1
+            popover.pressedInAnotherApp(at: NSPoint(x: onItem.midX, y: onItem.midY), eventNumber: ev)
+            popover.toggle(eventNumber: ev) {
                 let content = NSViewController()
                 content.view = NSView(frame: NSRect(x: 0, y: 0, width: 200, height: 120))
                 return content
             }
-            dispatchEvents(for: 0.15)
+            dispatchEvents(for: 0.05)
         }
 
+        // Rapid alternating toggle: open -> close -> open -> close.
         clickItem()
         XCTAssertTrue(popover.isShown, "a click on the item opens it")
         XCTAssertTrue(item.cell?.isHighlighted == true, "the item stays highlighted while open")
 
         clickItem()
-        dispatchEvents(for: 0.25)
-        XCTAssertFalse(popover.isShown, "a re-click on the item closes it for good")
+        XCTAssertFalse(popover.isShown, "a re-click on the item closes it immediately")
         XCTAssertFalse(item.cell?.isHighlighted == true, "closing clears the item highlight")
         XCTAssertNil(popover.popover.contentViewController, "closing releases popover content")
 
         clickItem()
-        XCTAssertTrue(popover.isShown)
+        XCTAssertTrue(popover.isShown, "a third click reopens it cleanly")
+
         // Above the button, toward the top edge of the screen's menu bar.
         let topOfBar = min(onItem.maxY + 4, (bar.screen?.frame.maxY ?? onItem.maxY + 4))
         popover.pressedInAnotherApp(at: NSPoint(x: onItem.midX, y: topOfBar))
-        dispatchEvents(for: 0.15)
         XCTAssertTrue(popover.isShown, "a press above the button in its menu bar column is the item's")
 
         // Below the button inside a tall notched menu bar (down to visibleFrame.maxY).
         let bottomOfBar = min(onItem.minY, bar.screen?.visibleFrame.maxY ?? onItem.minY)
         popover.pressedInAnotherApp(at: NSPoint(x: onItem.midX, y: bottomOfBar))
-        dispatchEvents(for: 0.15)
         XCTAssertTrue(popover.isShown, "a press at the bottom of the item's menu bar column is the item's")
 
         // Beside the button in another app closes it.
-        popover.pressedInAnotherApp(at: NSPoint(x: onItem.maxX + 40, y: onItem.midY))
-        dispatchEvents(for: 0.25)
+        popover.pressedInAnotherApp(at: NSPoint(x: onItem.maxX + 40, y: onItem.midY), eventNumber: 200)
         XCTAssertFalse(popover.isShown, "a press in another app closes it")
 
-        // A click in another of FanMac's own windows closes it via transient behaviour.
+        // A click in another of FanMac's own windows closes it via local monitor.
         clickItem()
         XCTAssertTrue(popover.isShown)
         if let click = NSEvent.mouseEvent(
@@ -177,14 +177,32 @@ final class MenuBarMenuTests: XCTestCase {
             timestamp: ProcessInfo.processInfo.systemUptime,
             windowNumber: elsewhere.windowNumber,
             context: nil,
-            eventNumber: 0,
+            eventNumber: 201,
             clickCount: 1,
             pressure: 1
         ) {
-            NSApp.postEvent(click, atStart: false)
+            _ = popover.handleLocalEvent(click)
         }
-        dispatchEvents(for: 0.25)
         XCTAssertFalse(popover.isShown, "a click in another of FanMac's windows closes it")
+
+        // Pressing Escape closes the popover and consumes the key event.
+        clickItem()
+        XCTAssertTrue(popover.isShown)
+        if let escape = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: 0,
+            context: nil,
+            characters: "\u{1b}",
+            charactersIgnoringModifiers: "\u{1b}",
+            isARepeat: false,
+            keyCode: 53
+        ) {
+            XCTAssertNil(popover.handleLocalEvent(escape), "Escape should be consumed when closing popover")
+        }
+        XCTAssertFalse(popover.isShown, "Escape closes the popover")
     }
 
     /// Guarding `eventNumber` to mouse events prevents an ObjC
@@ -279,41 +297,49 @@ final class MenuBarMenuTests: XCTestCase {
         XCTAssertTrue(popover.toggle(makeContent))
         XCTAssertTrue(popover.isShown)
 
-        // Simulate deactivation dismissal while the mouse is pressed inside the status button column.
+        // Deactivation while pressing inside the status button column must NOT close
+        // before the button's own toggle runs.
         fakeButtons = 1
         fakeLocation = NSPoint(x: onItem.midX, y: onItem.midY)
-        XCTAssertFalse(
-            popover.popoverShouldClose(popover.popover),
-            "transient close must be blocked while pressing the status item"
+        popover.handleApplicationDidResignActive()
+        XCTAssertTrue(
+            popover.isShown,
+            "resigning active while pressing the status item must leave closing to the button toggle"
         )
 
-        // Pressing elsewhere allows transient close.
-        fakeLocation = NSPoint(x: onItem.maxX + 50, y: onItem.midY)
-        XCTAssertTrue(popover.popoverShouldClose(popover.popover))
-
-        // No mouse button pressed (e.g. Escape / Cmd+Tab) allows transient close even if cursor hovers on icon.
-        fakeButtons = 0
-        fakeLocation = NSPoint(x: onItem.midX, y: onItem.midY)
-        XCTAssertTrue(popover.popoverShouldClose(popover.popover))
-
-        // Forced-dismiss fallback without an eventNumber (e.g. .appKitDefined while pressing anchor):
-        // the matching button-up shortly after must NOT reopen the popover.
-        fakeButtons = 1
-        fakeLocation = NSPoint(x: onItem.midX, y: onItem.midY)
-        popover.popover.close()
+        // Button toggle closes it cleanly.
+        XCTAssertFalse(popover.toggle(eventNumber: 54, makeContent))
         XCTAssertFalse(popover.isShown)
 
+        // Reopen, then simulate Cmd+Tab (no mouse button pressed) -> closes immediately
+        // without suppressing the next click.
+        XCTAssertTrue(popover.toggle(eventNumber: 55, makeContent))
+        XCTAssertTrue(popover.isShown)
         fakeButtons = 0
-        fakeTime = 100.08
-        XCTAssertFalse(
-            popover.toggle(eventNumber: 55, makeContent),
-            "matching mouse-up after forced deactivation close must not reopen"
-        )
+        fakeLocation = NSPoint(x: onItem.midX, y: onItem.midY)
+        popover.handleApplicationDidResignActive()
         XCTAssertFalse(popover.isShown)
-
-        // A subsequent click reopens cleanly.
-        fakeTime = 100.2
         XCTAssertTrue(popover.toggle(eventNumber: 56, makeContent))
+        XCTAssertTrue(popover.isShown)
+
+        // Even if an outside press closes on the exact same eventNumber before
+        // the button action runs, the matching toggle must NOT reopen the popover.
+        fakeButtons = 1
+        fakeLocation = NSPoint(x: onItem.maxX + 60, y: onItem.midY)
+        popover.pressedInAnotherApp(at: fakeLocation, eventNumber: 57)
+        XCTAssertFalse(popover.isShown)
+
+        fakeButtons = 0
+        fakeTime = 100.01
+        XCTAssertFalse(
+            popover.toggle(eventNumber: 57, makeContent),
+            "same-event toggle after outside monitor close must not reopen"
+        )
+        XCTAssertFalse(popover.isShown)
+
+        // A subsequent click with a new eventNumber reopens cleanly.
+        fakeTime = 100.1
+        XCTAssertTrue(popover.toggle(eventNumber: 58, makeContent))
         XCTAssertTrue(popover.isShown)
     }
 }
