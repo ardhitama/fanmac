@@ -25,11 +25,8 @@ class PermissionsManager: ObservableObject {
     @Published private(set) var installError: String?
     
     /// sudoers grants passwordless root to whatever file sits at this path, so
-    /// every directory on it must be writable only by root. /usr/local/bin is
-    /// not safe for this: Homebrew makes it user-writable on Intel Macs.
+    /// every directory on it must be writable only by root.
     nonisolated static let helperPath = "/Library/PrivilegedHelperTools/fanmac-smc-helper"
-    /// Earlier releases installed here (setuid root via scripts/install.sh).
-    nonisolated private static let legacyHelperPath = "/usr/local/bin/smc-helper"
     nonisolated private static let sudoersPath = "/etc/sudoers.d/smc-fan-helper"
     
     private init() {
@@ -163,8 +160,8 @@ class PermissionsManager: ObservableObject {
         return "identifier \"smc-helper\" and anchor apple generic and certificate leaf[subject.OU] = \"\(team)\""
     }
 
-    /// Root shell script that installs the bundled helper, points the sudoers
-    /// rule at it, and removes the legacy /usr/local/bin helper.
+    /// Root shell script that installs the bundled helper and points the
+    /// sudoers rule at it.
     ///
     /// The bundled helper and the person's temporary folder can be changed by
     /// anything running as the person, so both files are staged in the
@@ -201,7 +198,6 @@ class PermissionsManager: ObservableObject {
             "/usr/sbin/chown root:wheel \"$rule\"",
             "/bin/chmod 440 \"$rule\"",
             "/bin/mv -f \"$rule\" \(shellQuoted(sudoersPath))",
-            "/bin/rm -f \(shellQuoted(legacyHelperPath))",
         ]
         return lines.joined(separator: "\n")
     }

@@ -31,7 +31,6 @@ final class HelperInstallTests: XCTestCase {
         let script = PermissionsManager.installCommand(bundledHelperPath: "/usr/bin/true", requirement: requirement)
             .replacingOccurrences(of: "/Library/PrivilegedHelperTools", with: folder.appendingPathComponent("helpers").path)
             .replacingOccurrences(of: "/etc/sudoers.d", with: folder.appendingPathComponent("sudoers.d").path)
-            .replacingOccurrences(of: "/usr/local/bin/smc-helper", with: folder.appendingPathComponent("legacy").path)
             .replacingOccurrences(of: "/usr/sbin/chown root:wheel", with: "/usr/bin/true")
         let shell = Process()
         shell.executableURL = URL(fileURLWithPath: "/bin/sh")

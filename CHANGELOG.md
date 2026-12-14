@@ -2,6 +2,13 @@
 
 All notable changes to FanMac will be documented in this file.
 
+## [1.0.2] - 2026-12-14
+
+### Changes
+- **Apple Silicon (`arm64`) only**: dropped legacy Intel SMC keys, `fpe2` parsing/encoding, and `x86_64` build slices for a leaner app and helper.
+- **Removed legacy `tests.fan` migration and pre-1.0 `/usr/local/bin/smc-helper` cleanup**.
+- **Clean Swift 6 build**: marked `FanRPMBounds` as `nonisolated` to eliminate actor-isolation compiler warnings.
+
 ## [1.0.1] - 2026-12-14
 
 ### Fixes

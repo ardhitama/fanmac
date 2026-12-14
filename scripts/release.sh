@@ -9,7 +9,7 @@
 #
 # The version is MARKETING_VERSION in fan.xcodeproj. Commit it and its
 # CHANGELOG section on main first: the release adds no commits. It:
-#   1. builds a universal Release from the clean main checkout, signs it
+#   1. builds an Apple Silicon Release from the clean main checkout, signs it
 #      inside-out with Developer ID, notarizes and staples it, and checks the
 #      archive it will upload;
 #   2. writes and audits the cask, uploads fanmac-macos.tar.gz and its
@@ -144,12 +144,12 @@ cleanup() {
 trap cleanup EXIT
 
 # Checks an archive as a user receives it: one app, signed with Developer ID
-# and the hardened runtime, notarized, universal, and at this version.
+# and the hardened runtime, notarized, arm64, and at this version.
 verify_archive() {
     local archive="$1"
     local directory="$2"
     local app="$directory/FanMac.app"
-    local path arch details
+    local path details
     mkdir -p "$directory"
     tar -xzf "$archive" -C "$directory"
     [[ "$(ls -A "$directory")" == FanMac.app ]] || die "$archive must hold only FanMac.app"
@@ -157,9 +157,7 @@ verify_archive() {
     xcrun stapler validate -q "$app" || die "$archive: the app has no stapled notarization ticket"
     spctl --assess --type execute "$app" || die "$archive: Gatekeeper rejects the app"
     for path in "${EXECUTABLES[@]}"; do
-        for arch in arm64 x86_64; do
-            lipo "$app/$path" -verify_arch "$arch" || die "$archive: $path has no $arch slice"
-        done
+        lipo "$app/$path" -verify_arch arm64 || die "$archive: $path has no arm64 slice"
         details="$(codesign --display --verbose=2 "$app/$path" 2>&1)"
         grep -q '^Authority=Developer ID Application:' <<<"$details" || \
             die "$archive: $path is not signed with Developer ID"
@@ -187,6 +185,7 @@ cask "fanmac" do
   desc "Monitor temperatures and control fan speeds from the menu bar"
   homepage "https://github.com/$SOURCE_REPO"
 
+  depends_on arch: :arm64
   depends_on macos: :tahoe
 
   app "FanMac.app"
@@ -202,7 +201,6 @@ cask "fanmac" do
       trash:  [
         "~/Library/Application Support/FanMac",
         "~/Library/Preferences/com.ardhitama.fanmac.app.plist",
-        "~/Library/Preferences/tests.fan.plist",
       ]
 
   caveats <<~EOS
@@ -323,7 +321,7 @@ else
     # A draft release does not reliably create its tag, and publishing a draft
     # whose tag is missing fails, so create the tag first.
     git -C "$TAP_DIR" push --quiet origin "HEAD:refs/tags/$RELEASE_TAG"
-    RELEASE_NOTES="FanMac $VERSION for macOS 26.1 or later, on Apple silicon or Intel. Signed with Developer ID and notarized by Apple.
+    RELEASE_NOTES="FanMac $VERSION for macOS 26.1 or later, on Apple Silicon. Signed with Developer ID and notarized by Apple.
 
 \`\`\`sh
 brew trust --tap $TAP_NAME
