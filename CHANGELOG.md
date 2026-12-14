@@ -2,6 +2,11 @@
 
 All notable changes to FanMac will be documented in this file.
 
+## [1.0.3] - 2026-12-14
+
+### Fixes
+- **Menu bar click and toggle behaviour (aligned with Cleven)**: highlights the menu bar icon while the popover is open, uses cooperative app activation (`NSApp.activate()`) instead of forcibly stealing focus from the frontmost window, animates popover close via `performClose(nil)`, and checks the full menu-bar column (including above/below the button on notched displays) using the event's screen coordinates so re-clicking the icon always closes the popover cleanly.
+
 ## [1.0.2] - 2026-12-14
 
 ### Changes

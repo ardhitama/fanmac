@@ -14,19 +14,13 @@ import Combine
 
 class StatusBarManager: ObservableObject {
     private var statusItem: NSStatusItem?
-    private var popover: NSPopover?
+    private var menuBarPopover: MenuBarPopover?
     private var refreshTimer: Timer?
     /// Builds the popover's SwiftUI content on demand, editing its widgets
     /// when asked. Kept as a factory (not a retained view) so the heavy
     /// hierarchy — dashboard gauges, Metal glass panels, the spinning-fan
     /// animation — exists only while the popover is open.
     var popoverContentProvider: ((_ editingWidgets: Bool) -> NSViewController)?
-    private var popoverCloseObserver: PopoverCloseObserver?
-    /// Closes the popover on a click in another app, while it's open.
-    private var outsideClicks: Any?
-    /// Prevents re-clicking the status item while the popover is open from
-    /// dismissing on mouse-down and reopening on mouse-up.
-    private var popoverGate = StatusBarPopoverGate()
     private var lastRenderedText: String?
     /// The app icon's pinwheel, a template image in the asset catalog
     /// (`scripts/generate-app-icon.py` draws it), so the system tints it to
@@ -75,31 +69,10 @@ class StatusBarManager: ObservableObject {
     }
 
     private func ensurePopoverExists() {
-        if popover == nil {
-            let popover = NSPopover()
-            popover.behavior = .transient
-            // The content reaches under the arrow, so the popover's frost
-            // colours the arrow as it does the rest.
-            popover.hasFullSizeContent = true
-            // The size comes from the content's preferredContentSize.
-            // Release the SwiftUI hierarchy (and its Metal pipeline / animations)
-            // the moment the popover closes — NSPopover otherwise retains its
-            // contentViewController and keeps rendering it in the background.
-            let observer = PopoverCloseObserver(
-                shouldClose: { [weak self] in
-                    guard let self else { return true }
-                    return self.shouldAllowTransientClose(for: NSApp.currentEvent)
-                },
-                onClose: { [weak self] in
-                    guard let self else { return }
-                    self.recordPopoverClosed(for: NSApp.currentEvent)
-                    self.popover?.contentViewController = nil
-                    self.stopWatchingOutsideClicks()
-                }
-            )
-            popover.delegate = observer
-            self.popoverCloseObserver = observer
-            self.popover = popover
+        if let menuBarPopover {
+            menuBarPopover.anchor = statusItem?.button
+        } else {
+            menuBarPopover = MenuBarPopover(anchor: statusItem?.button)
         }
     }
 
@@ -144,6 +117,7 @@ class StatusBarManager: ObservableObject {
                 NSStatusBar.system.removeStatusItem(item)
                 self.statusItem = nil
             }
+            self.menuBarPopover?.anchor = nil
 
             print("StatusBar: Menu bar icon hidden")
         }
@@ -268,20 +242,10 @@ class StatusBarManager: ObservableObject {
 
     @objc private func statusBarButtonClicked(_ sender: NSButton) {
         let event = NSApp.currentEvent
-        let isSecondary = event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true
-        switch popoverGate.actionForButtonClick(
-            isPopoverShown: popover?.isShown == true,
-            isSecondaryClick: isSecondary,
-            eventNumber: event?.eventNumber
-        ) {
-        case .showMenu:
+        if event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true {
             showMenu()
-        case .showPopover:
-            showPopover(editingWidgets: false)
-        case .closePopover:
-            closePopover()
-        case .ignoreAlreadyDismissed:
-            break
+        } else {
+            togglePopover(eventNumber: event?.eventNumber)
         }
     }
 
@@ -307,7 +271,7 @@ class StatusBarManager: ObservableObject {
     }
 
     private func showMenu() {
-        closePopover()
+        menuBarPopover?.closeImmediately()
         // Shown as the item's own menu, so the menu bar places it and shows
         // the item pressed, as it does every other item's.
         guard let statusItem else { return }
@@ -332,70 +296,195 @@ class StatusBarManager: ObservableObject {
         onQuitApp?()
     }
 
-    private func showPopover(editingWidgets: Bool) {
-        guard let button = statusItem?.button, let popover, !popover.isShown else { return }
-        // Content is built on open and released on close, so the SwiftUI
-        // hierarchy does not keep rendering in the background.
+    private func togglePopover(eventNumber: Int?) {
+        guard let menuBarPopover else { return }
         guard let popoverContentProvider else {
             print("StatusBar: Popover content provider is nil")
             return
         }
-        popoverGate.reset()
-        popover.contentViewController = popoverContentProvider(editingWidgets)
-
-        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        // macOS draws the item pressed while its popover is open.
-        // A transient popover closes on a click elsewhere only while its app
-        // is active, and a status item's click doesn't activate the app.
-        // The deprecated call is deliberate: measured on macOS 27.2, plain
-        // `activate()` left the app in front frontmost, while this one made
-        // FanMac frontmost with the popover key.
-        NSApp.activate(ignoringOtherApps: true)
-        popover.contentViewController?.view.window?.makeKey()
-        // Activation is the system's to grant, so a click in any other app
-        // also closes the popover, as other menu bar items' popovers do; a click
-        // in FanMac's own windows still reaches the transient behaviour.
-        stopWatchingOutsideClicks()
-        outsideClicks = NSEvent.addGlobalMonitorForEvents(
-            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
-        ) { [weak self] event in
-            MainActor.assumeIsolated {
-                guard let self, !self.isClickOnStatusButton(event) else { return }
-                self.closePopover()
-            }
+        let opened = menuBarPopover.toggle(eventNumber: eventNumber) {
+            popoverContentProvider(false)
         }
+        guard opened else { return }
+        // Active, the app gives the popover the keyboard, and the transient
+        // behaviour closes it as the app resigns; the popover's own monitor
+        // closes it when the system keeps another app in front.
+        NSApp.activate()
     }
-    
+
+    private func showPopover(editingWidgets: Bool) {
+        guard let menuBarPopover else { return }
+        guard let popoverContentProvider else {
+            print("StatusBar: Popover content provider is nil")
+            return
+        }
+        let opened = menuBarPopover.show {
+            popoverContentProvider(editingWidgets)
+        }
+        guard opened else { return }
+        NSApp.activate()
+    }
+
     func closePopover() {
-        popover?.close()
+        menuBarPopover?.close()
     }
 
-    private func isClickOnStatusButton(_ event: NSEvent?) -> Bool {
-        guard let event else { return false }
-        let isMouseDown = event.type == .leftMouseDown || event.type == .rightMouseDown
-        guard isMouseDown, let buttonWindow = statusItem?.button?.window else { return false }
-        return event.window === buttonWindow || buttonWindow.frame.contains(NSEvent.mouseLocation)
-    }
-
-    private func shouldAllowTransientClose(for event: NSEvent?) -> Bool {
-        popoverGate.shouldAllowTransientClose(isMouseDownOnStatusButton: isClickOnStatusButton(event))
-    }
-
-    private func recordPopoverClosed(for event: NSEvent?) {
-        popoverGate.recordDidClose(
-            isMouseDownOnStatusButton: isClickOnStatusButton(event),
-            eventNumber: event?.eventNumber
-        )
-    }
-
-    private func stopWatchingOutsideClicks() {
-        if let outsideClicks { NSEvent.removeMonitor(outsideClicks) }
-        outsideClicks = nil
-    }
-    
     deinit {
         refreshTimer?.invalidate()
-        if let outsideClicks { NSEvent.removeMonitor(outsideClicks) }
+    }
+}
+
+/// The menu bar item's popover, shown from the item's button: a click
+/// anywhere else closes it, as every menu bar item's does, and so does a
+/// click on the item itself.
+@MainActor
+final class MenuBarPopover: NSObject, NSPopoverDelegate {
+    /// Its content reaches under the arrow, so the content's frost fills the
+    /// arrow too.
+    let popover = NSPopover()
+    /// What happens once it has closed, however it closed.
+    var didClose: () -> Void = {}
+    /// The button it shows from, which shows pressed while it's open.
+    weak var anchor: NSButton?
+    /// Closes it on a press in another app, while it's open.
+    private var outsidePresses: Any?
+    /// True while `close()` / `closeImmediately()` drives closure, so a stale
+    /// `NSApp.currentEvent` cannot block an explicit close.
+    private var isClosingProgrammatically = false
+    /// Guards local transient dismissal when FanMac itself is active.
+    private var gate = StatusBarPopoverGate()
+
+    init(anchor: NSButton? = nil) {
+        self.anchor = anchor
+        super.init()
+        popover.behavior = .transient
+        popover.hasFullSizeContent = true
+        popover.delegate = self
+    }
+
+    var isShown: Bool { popover.isShown }
+
+    /// Closes it while it shows, or else shows `content` under the button.
+    /// Returns whether it shows now.
+    @discardableResult
+    func toggle(eventNumber: Int? = nil, _ content: () -> NSViewController) -> Bool {
+        switch gate.actionForButtonClick(
+            isPopoverShown: popover.isShown,
+            isSecondaryClick: false,
+            eventNumber: eventNumber
+        ) {
+        case .closePopover:
+            close()
+            return false
+        case .ignoreAlreadyDismissed:
+            return false
+        case .showPopover, .showMenu:
+            return show(content)
+        }
+    }
+
+    /// Shows `content` under the button if not already shown.
+    /// Returns whether it shows now.
+    @discardableResult
+    func show(_ content: () -> NSViewController) -> Bool {
+        guard let anchor, !popover.isShown else { return false }
+        gate.reset()
+        // Content is built on open and released on close, so the SwiftUI
+        // hierarchy does not keep rendering in the background.
+        popover.contentViewController = content()
+        popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
+        anchor.highlight(true)
+        // A transient popover closes on a click elsewhere only while its app is
+        // active, and activation is the system's to grant: the app in front may
+        // keep it, so a click in another app would leave the popover open.
+        // A click anywhere else closes it, as every menu bar item's does; one
+        // in FanMac's own windows still reaches the transient behaviour. A
+        // global event's location is on the screen.
+        stopWatchingOutsidePresses()
+        outsidePresses = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        ) { [weak self] event in
+            MainActor.assumeIsolated { self?.pressedInAnotherApp(at: event.locationInWindow) }
+        }
+        return true
+    }
+
+    func close() {
+        guard popover.isShown else { return }
+        isClosingProgrammatically = true
+        popover.performClose(nil)
+        isClosingProgrammatically = false
+    }
+
+    func closeImmediately() {
+        guard popover.isShown else { return }
+        isClosingProgrammatically = true
+        popover.close()
+        isClosingProgrammatically = false
+    }
+
+    /// Closes it on a press another app took at `point` on the screen, unless
+    /// the press is on the button. The menu bar draws the button outside this
+    /// app, so the button's own press arrives as another app's: it would close
+    /// the popover, and the button's click would then open it again. The
+    /// button's click closes it instead. The menu bar takes a press as the
+    /// button's anywhere in its column, from the menu bar's bottom (below the
+    /// button on a display with a notch) to the screen's top.
+    func pressedInAnotherApp(at point: NSPoint) {
+        if isPointInAnchorColumn(point) { return }
+        close()
+    }
+
+    func isPointInAnchorColumn(_ point: NSPoint) -> Bool {
+        guard let anchor, let window = anchor.window else { return false }
+        let button = window.convertToScreen(anchor.convert(anchor.bounds, to: nil))
+        let screenFrame = window.screen?.frame
+        let visibleFrame = window.screen?.visibleFrame
+        let bottom = min(button.minY, visibleFrame?.maxY ?? button.minY)
+        let top = max(button.maxY, screenFrame?.maxY ?? .greatestFiniteMagnitude)
+        return (button.minX...button.maxX).contains(point.x) && (bottom...top).contains(point.y)
+    }
+
+    private func isMouseDownOnAnchor(_ event: NSEvent?) -> Bool {
+        guard let event,
+              event.type == .leftMouseDown || event.type == .rightMouseDown
+        else { return false }
+        if let window = anchor?.window, event.window === window {
+            return true
+        }
+        let screenPoint = event.window.map { $0.convertPoint(toScreen: event.locationInWindow) }
+            ?? event.locationInWindow
+        return isPointInAnchorColumn(screenPoint)
+    }
+
+    func popoverShouldClose(_ popover: NSPopover) -> Bool {
+        if isClosingProgrammatically { return true }
+        return gate.shouldAllowTransientClose(isMouseDownOnStatusButton: isMouseDownOnAnchor(NSApp.currentEvent))
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        if !isClosingProgrammatically, isMouseDownOnAnchor(NSApp.currentEvent) {
+            gate.recordDidClose(
+                isMouseDownOnStatusButton: true,
+                eventNumber: NSApp.currentEvent?.eventNumber
+            )
+        }
+        anchor?.highlight(false)
+        stopWatchingOutsidePresses()
+        // Release the SwiftUI hierarchy (and its Metal pipeline / animations)
+        // the moment the popover closes — NSPopover otherwise retains its
+        // contentViewController and keeps rendering it in the background.
+        popover.contentViewController = nil
+        didClose()
+    }
+
+    private func stopWatchingOutsidePresses() {
+        if let outsidePresses { NSEvent.removeMonitor(outsidePresses) }
+        outsidePresses = nil
+    }
+
+    deinit {
+        if let outsidePresses { NSEvent.removeMonitor(outsidePresses) }
     }
 }
 
@@ -450,18 +539,4 @@ nonisolated struct StatusBarPopoverGate {
         }
         return isPopoverShown ? .closePopover : .showPopover
     }
-}
-
-/// Releases popover content when the popover closes. NSPopover retains its
-/// contentViewController, so without this the SwiftUI hierarchy keeps rendering
-/// (and holding a Metal pipeline) while the popover is hidden.
-private final class PopoverCloseObserver: NSObject, NSPopoverDelegate {
-    private let shouldClose: () -> Bool
-    private let onClose: () -> Void
-    init(shouldClose: @escaping () -> Bool, onClose: @escaping () -> Void) {
-        self.shouldClose = shouldClose
-        self.onClose = onClose
-    }
-    func popoverShouldClose(_ popover: NSPopover) -> Bool { shouldClose() }
-    func popoverDidClose(_ notification: Notification) { onClose() }
 }
