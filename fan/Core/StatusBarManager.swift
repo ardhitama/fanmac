@@ -58,16 +58,25 @@ class StatusBarManager: ObservableObject {
                 return
             }
             self.createStatusItemIfNeeded()
-            self.startRefreshTimer()
+            self.updateRefreshTimerState()
         }
     }
 
-    private func startRefreshTimer() {
-        guard refreshTimer == nil else { return }
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
-            self?.refreshDisplay()
+    /// Runs the 3-second battery power timer only while the status item is
+    /// visible and showing `"power"`; all other modes are pushed directly from
+    /// `SystemMonitor` readings with zero extra idle wakeups.
+    private func updateRefreshTimerState() {
+        if statusItem != nil, displayMode == "power" {
+            guard refreshTimer == nil else { return }
+            refreshTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+                self?.refreshDisplay()
+            }
+            refreshTimer?.tolerance = 0.75
+            RunLoop.current.add(refreshTimer!, forMode: .common)
+        } else {
+            refreshTimer?.invalidate()
+            refreshTimer = nil
         }
-        RunLoop.current.add(refreshTimer!, forMode: .common)
     }
 
     private func ensurePopoverExists() {
@@ -123,6 +132,7 @@ class StatusBarManager: ObservableObject {
                 self.statusItem = nil
             }
             self.menuBarPopover?.anchor = nil
+            self.updateRefreshTimerState()
 
             print("StatusBar: Menu bar icon hidden")
         }
@@ -138,7 +148,7 @@ class StatusBarManager: ObservableObject {
             }
 
             self.createStatusItemIfNeeded()
-            self.startRefreshTimer()
+            self.updateRefreshTimerState()
             self.setDisplayMode(self.displayMode)
             self.updateDisplay()
 
@@ -168,8 +178,13 @@ class StatusBarManager: ObservableObject {
 
     func setDisplayMode(_ mode: String) {
         DispatchQueue.main.async { [weak self] in
-            self?.displayMode = mode
-            self?.updateDisplay()
+            guard let self else { return }
+            self.displayMode = mode
+            self.updateRefreshTimerState()
+            if mode == "power" {
+                BatteryMonitor.shared.refreshSystemPower()
+            }
+            self.updateDisplay()
         }
     }
     
@@ -177,7 +192,7 @@ class StatusBarManager: ObservableObject {
     /// the battery otherwise, so Power in the menu bar reads it here.
     func refreshDisplay() {
         if displayMode == "power" {
-            BatteryMonitor.shared.updateBatteryInfo()
+            BatteryMonitor.shared.refreshSystemPower()
         }
         updateDisplay()
     }

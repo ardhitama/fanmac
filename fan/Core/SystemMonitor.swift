@@ -104,6 +104,10 @@ class SystemMonitor: ObservableObject {
     @Published var hasAccess = false
     @Published var lastError: String?
     
+    /// Called on the main thread after each completed sensor poll, so the menu
+    /// bar icon can refresh without running its own independent polling timer.
+    var onReadingsUpdated: (() -> Void)?
+    
     private var smcConnection: io_connect_t = 0
     private var monitoringTimer: Timer?
     private var fanDetectionRetry: DispatchWorkItem?
@@ -117,6 +121,11 @@ class SystemMonitor: ObservableObject {
         return min(Self.monitoringIntervalRange.upperBound, max(Self.monitoringIntervalRange.lowerBound, saved))
     }
     private var keyInfoCache: [UInt32: CachedKeyInfo] = [:]
+    /// Dense list of sensors confirmed present on this Mac (populated on the
+    /// first poll on `smcQueue`), avoiding repeated dictionary lookups and
+    /// absent-key skips on every subsequent tick.
+    private var activeCPUSensors: [(keyCode: UInt32, keyInfo: SMCKeyData_keyInfo_t)]?
+    private var activeGPUSensors: [(keyCode: UInt32, keyInfo: SMCKeyData_keyInfo_t)]?
     /// Serializes all SMC reads and the state they mutate (`keyInfoCache`,
     /// `lastGPUTemp`). Running detectFans() on the caller's thread while
     /// updateReadings() filled the cache on a global queue raced on the
@@ -163,7 +172,7 @@ class SystemMonitor: ObservableObject {
     // between a number and "--". Hold the last good value for a short window to
     // ride over those gaps; after it, report nil honestly (GPU genuinely idle).
     private var lastGPUTemp: Double?
-    private var lastGPUTempAt = Date.distantPast
+    private var lastGPUTempAt: TimeInterval = -.infinity
     private let gpuTempHoldWindow: TimeInterval = 8.0
     /// Whether this Mac uses lowercase `F%dmd` (M5) instead of `F%dMd`. Read on `smcQueue`.
     private var usesLowercaseFanModeKey: Bool?
@@ -259,9 +268,12 @@ class SystemMonitor: ObservableObject {
 
     private func scheduleTimer() {
         monitoringTimer?.invalidate()
-        monitoringTimer = Timer.scheduledTimer(withTimeInterval: monitoringInterval, repeats: true) { [weak self] _ in
+        let interval = monitoringInterval
+        monitoringTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             self?.updateReadings()
         }
+        // Allow macOS timer coalescing so idle wakeups align with system ticks.
+        monitoringTimer?.tolerance = interval * 0.25
         RunLoop.current.add(monitoringTimer!, forMode: .common)
     }
 
@@ -371,14 +383,21 @@ class SystemMonitor: ObservableObject {
             
             // Read temperatures — hottest plausible Apple Silicon die sensor so
             // a gated ~2°C core never wins over the real cluster temperature.
-            let cpuTemp = self.hottestTemperature(Self.cpuTempKeyCodes)
-            var gpuTemp = self.hottestTemperature(Self.gpuTempKeyCodes)
+            let cpuTemp = self.hottestTemperature(
+                candidateKeyCodes: Self.cpuTempKeyCodes,
+                activeCache: &self.activeCPUSensors
+            )
+            var gpuTemp = self.hottestTemperature(
+                candidateKeyCodes: Self.gpuTempKeyCodes,
+                activeCache: &self.activeGPUSensors
+            )
 
             // Smooth over brief GPU power-gating so the readout doesn't flicker.
+            let nowUptime = ProcessInfo.processInfo.systemUptime
             if let g = gpuTemp {
                 self.lastGPUTemp = g
-                self.lastGPUTempAt = Date()
-            } else if Date().timeIntervalSince(self.lastGPUTempAt) < self.gpuTempHoldWindow {
+                self.lastGPUTempAt = nowUptime
+            } else if nowUptime - self.lastGPUTempAt < self.gpuTempHoldWindow {
                 gpuTemp = self.lastGPUTemp
             }
             
@@ -428,6 +447,7 @@ class SystemMonitor: ObservableObject {
                 if self.numberOfFans == 0 && !speeds.isEmpty {
                     self.numberOfFans = speeds.count
                 }
+                self.onReadingsUpdated?()
             }
         }
     }
@@ -500,59 +520,22 @@ class SystemMonitor: ObservableObject {
         readSMCValue(keyCode: fourCharCodeFrom(key))
     }
 
-    private func readSMCValue(keyCode: UInt32) -> Double? {
+    private func resolveKeyInfo(keyCode: UInt32) -> SMCKeyData_keyInfo_t? {
         guard smcConnection != 0 else { return nil }
-        
-        // 1. Get Key Info (cache both found keys and hardware-absent 0x84 keys)
-        let keyInfo: SMCKeyData_keyInfo_t
         if let cached = keyInfoCache[keyCode] {
             switch cached {
-            case .found(let info): keyInfo = info
+            case .found(let info): return info
             case .absent: return nil
             }
-        } else {
-            var input = SMCParamStruct()
-            input.key = keyCode
-            input.data8 = SMC_CMD_READ_KEYINFO
-            
-            var output = SMCParamStruct()
-            let inputSize = MemoryLayout<SMCParamStruct>.size
-            var outputSize = MemoryLayout<SMCParamStruct>.size
-            
-            let result = IOConnectCallStructMethod(
-                smcConnection,
-                KERNEL_INDEX_SMC,
-                &input,
-                inputSize,
-                &output,
-                &outputSize
-            )
-            
-            if result != kIOReturnSuccess || output.result != 0 {
-                if result == kIOReturnSuccess && output.result == SMC_RESULT_KEY_NOT_FOUND {
-                    keyInfoCache[keyCode] = .absent
-                }
-                return nil
-            }
-            
-            let info = output.keyInfo
-            if info.dataSize == 0 || info.dataSize > 32 {
-                return nil
-            }
-            keyInfoCache[keyCode] = .found(info)
-            keyInfo = info
         }
-        
-        // 2. Read Data
         var input = SMCParamStruct()
         input.key = keyCode
-        input.keyInfo = keyInfo
-        input.data8 = SMC_CMD_READ_BYTES
-        
+        input.data8 = SMC_CMD_READ_KEYINFO
+
         var output = SMCParamStruct()
         let inputSize = MemoryLayout<SMCParamStruct>.size
         var outputSize = MemoryLayout<SMCParamStruct>.size
-        
+
         let result = IOConnectCallStructMethod(
             smcConnection,
             KERNEL_INDEX_SMC,
@@ -561,24 +544,89 @@ class SystemMonitor: ObservableObject {
             &output,
             &outputSize
         )
-        
+
+        if result != kIOReturnSuccess || output.result != 0 {
+            if result == kIOReturnSuccess && output.result == SMC_RESULT_KEY_NOT_FOUND {
+                keyInfoCache[keyCode] = .absent
+            }
+            return nil
+        }
+
+        let info = output.keyInfo
+        if info.dataSize == 0 || info.dataSize > 32 {
+            return nil
+        }
+        keyInfoCache[keyCode] = .found(info)
+        return info
+    }
+
+    private func readSMCValue(keyCode: UInt32, keyInfo: SMCKeyData_keyInfo_t) -> Double? {
+        guard smcConnection != 0 else { return nil }
+        var input = SMCParamStruct()
+        input.key = keyCode
+        input.keyInfo = keyInfo
+        input.data8 = SMC_CMD_READ_BYTES
+
+        var output = SMCParamStruct()
+        let inputSize = MemoryLayout<SMCParamStruct>.size
+        var outputSize = MemoryLayout<SMCParamStruct>.size
+
+        let result = IOConnectCallStructMethod(
+            smcConnection,
+            KERNEL_INDEX_SMC,
+            &input,
+            inputSize,
+            &output,
+            &outputSize
+        )
+
         if result != kIOReturnSuccess || output.result != 0 {
             return nil
         }
-        
-        // 3. Parse Data
+
         return parseSMCBytes(output.bytes, dataType: keyInfo.dataType, dataSize: keyInfo.dataSize)
     }
 
-    /// Hottest plausible sensor across a candidate list. Apple Silicon exposes
-    /// many per-core die sensors; gated cores report ~1-2°C, so the `floor`
-    /// filters that garbage and we keep the maximum — the hottest active
-    /// core/cluster — rather than the first key that happens to parse.
-    private func hottestTemperature(_ keyCodes: [UInt32], floor: Double = 10, ceiling: Double = 130) -> Double? {
+    private func readSMCValue(keyCode: UInt32) -> Double? {
+        guard let keyInfo = resolveKeyInfo(keyCode: keyCode) else { return nil }
+        return readSMCValue(keyCode: keyCode, keyInfo: keyInfo)
+    }
+
+    /// Hottest plausible sensor across a candidate list. After probing on the
+    /// first poll, stores only present sensors in `activeCache` so subsequent
+    /// polls iterate a dense array with zero dictionary lookups or absent skips.
+    private func hottestTemperature(
+        candidateKeyCodes: [UInt32],
+        activeCache: inout [(keyCode: UInt32, keyInfo: SMCKeyData_keyInfo_t)]?,
+        floor: Double = 10,
+        ceiling: Double = 130
+    ) -> Double? {
+        if activeCache == nil {
+            var present: [(keyCode: UInt32, keyInfo: SMCKeyData_keyInfo_t)] = []
+            present.reserveCapacity(candidateKeyCodes.count)
+            for keyCode in candidateKeyCodes {
+                if let info = resolveKeyInfo(keyCode: keyCode) {
+                    present.append((keyCode, info))
+                }
+            }
+            // Only freeze the compact list once SMC answered for at least one key;
+            // if SMC was temporarily unavailable, re-probe on the next poll.
+            if !present.isEmpty {
+                activeCache = present
+            }
+        }
         var hottest: Double? = nil
-        for keyCode in keyCodes {
-            if let t = readSMCValue(keyCode: keyCode), t > floor, t < ceiling {
-                hottest = max(hottest ?? t, t)
+        if let sensors = activeCache {
+            for sensor in sensors {
+                if let t = readSMCValue(keyCode: sensor.keyCode, keyInfo: sensor.keyInfo), t > floor, t < ceiling {
+                    hottest = max(hottest ?? t, t)
+                }
+            }
+        } else {
+            for keyCode in candidateKeyCodes {
+                if let t = readSMCValue(keyCode: keyCode), t > floor, t < ceiling {
+                    hottest = max(hottest ?? t, t)
+                }
             }
         }
         return hottest

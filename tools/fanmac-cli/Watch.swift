@@ -76,7 +76,17 @@ final class WatchSession {
                 nextRefresh = Date().addingTimeInterval(1)
             }
             render()
-            for key in readKeys(timeout: 120) where !handle(key) {
+            // Sleep until the earliest upcoming deadline instead of polling
+            // 8x/sec when idle (~8x fewer wakeups and frame rebuilds).
+            var nextWake = nextRefresh
+            if !pending.isEmpty {
+                nextWake = min(nextWake, lastAdjust.addingTimeInterval(0.36))
+            }
+            if let notice, notice.until > Date() {
+                nextWake = min(nextWake, notice.until)
+            }
+            let waitMs = max(10, min(1000, Int32((nextWake.timeIntervalSinceNow * 1000).rounded(.up))))
+            for key in readKeys(timeout: waitMs) where !handle(key) {
                 if !pending.isEmpty { sendPending() }
                 return 0
             }

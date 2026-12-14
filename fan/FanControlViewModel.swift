@@ -63,6 +63,12 @@ class FanControlViewModel: ObservableObject {
     private let systemMonitor: SystemMonitor
     let fanController: FanController
     private var cancellables = Set<AnyCancellable>()
+
+    /// Notified on the main thread whenever `SystemMonitor` completes a sensor poll.
+    var onReadingsUpdated: (() -> Void)? {
+        get { systemMonitor.onReadingsUpdated }
+        set { systemMonitor.onReadingsUpdated = newValue }
+    }
     
     /// Tests pass their own monitor and helper. A default argument would
     /// build the monitor outside the main actor.
@@ -165,17 +171,26 @@ class FanControlViewModel: ObservableObject {
     
     private func setupBindings() {
         let main = DispatchQueue.main
-        // System monitor bindings
-        systemMonitor.$cpuTemperature.receive(on: main).assign(to: &$cpuTemperature)
-        systemMonitor.$gpuTemperature.receive(on: main).assign(to: &$gpuTemperature)
-        systemMonitor.$fanSpeeds.receive(on: main).assign(to: &$fanSpeeds)
-        systemMonitor.$fanMinSpeeds.receive(on: main).assign(to: &$fanMinSpeeds)
-        systemMonitor.$fanMaxSpeeds.receive(on: main).assign(to: &$fanMaxSpeeds)
-        systemMonitor.$numberOfFans.receive(on: main).assign(to: &$numberOfFans)
-        systemMonitor.$hasNoFans.receive(on: main).assign(to: &$hasNoFans)
-        systemMonitor.$isMonitoring.receive(on: main).assign(to: &$isMonitoring)
-        systemMonitor.$hasAccess.receive(on: main).assign(to: &$hasAccess)
-        systemMonitor.$lastError.receive(on: main).assign(to: &$lastError)
+        // SystemMonitor always publishes on main; assign synchronously without
+        // queuing redundant DispatchQueue.main.async hops per property.
+        systemMonitor.$cpuTemperature.removeDuplicates().assign(to: &$cpuTemperature)
+        systemMonitor.$gpuTemperature.removeDuplicates().assign(to: &$gpuTemperature)
+        systemMonitor.$fanSpeeds.removeDuplicates().sink { [weak self] speeds in
+            guard let self else { return }
+            self.fanSpeeds = speeds
+            self.recomputeCurrentFanSpeed(speeds: speeds, fanCount: self.numberOfFans)
+        }.store(in: &cancellables)
+        systemMonitor.$fanMinSpeeds.removeDuplicates().assign(to: &$fanMinSpeeds)
+        systemMonitor.$fanMaxSpeeds.removeDuplicates().assign(to: &$fanMaxSpeeds)
+        systemMonitor.$numberOfFans.removeDuplicates().sink { [weak self] count in
+            guard let self else { return }
+            self.numberOfFans = count
+            self.recomputeCurrentFanSpeed(speeds: self.fanSpeeds, fanCount: count)
+        }.store(in: &cancellables)
+        systemMonitor.$hasNoFans.removeDuplicates().assign(to: &$hasNoFans)
+        systemMonitor.$isMonitoring.removeDuplicates().assign(to: &$isMonitoring)
+        systemMonitor.$hasAccess.removeDuplicates().assign(to: &$hasAccess)
+        systemMonitor.$lastError.removeDuplicates().assign(to: &$lastError)
 
         // Fan controller bindings
         fanController.$mode.receive(on: main).assign(to: &$controlMode)
@@ -188,21 +203,21 @@ class FanControlViewModel: ObservableObject {
         fanController.$isControlEnabled.receive(on: main).assign(to: &$isControlEnabled)
         fanController.$appliedTargets.receive(on: main).assign(to: &$appliedTargets)
         fanController.$lastFailure.receive(on: main).assign(to: &$lastFailure)
+    }
 
-        // Average reported RPM across detected fans (display / menu bar).
-        Publishers.CombineLatest($fanSpeeds, $numberOfFans)
-            .receive(on: main)
-            .sink { [weak self] speeds, n in
-                guard let self else { return }
-                guard !speeds.isEmpty, n > 0 else {
-                    self.currentFanSpeed = 0
-                    return
-                }
-                let slice = min(speeds.count, n)
-                let sum = speeds.prefix(slice).reduce(0, +)
-                self.currentFanSpeed = Int(round(Double(sum) / Double(slice)))
-            }
-            .store(in: &cancellables)
+    /// Average reported RPM across detected fans (display / menu bar).
+    private func recomputeCurrentFanSpeed(speeds: [Int], fanCount: Int) {
+        let next: Int
+        if speeds.isEmpty || fanCount <= 0 {
+            next = 0
+        } else {
+            let slice = min(speeds.count, fanCount)
+            let sum = speeds.prefix(slice).reduce(0, +)
+            next = Int(round(Double(sum) / Double(slice)))
+        }
+        if currentFanSpeed != next {
+            currentFanSpeed = next
+        }
     }
     
     // MARK: - Monitoring Control

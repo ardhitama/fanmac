@@ -125,6 +125,29 @@ private final class OneShot {
     }
 }
 
+/// Thread-safe one-way readiness gate so background callers (like `ControlServer`)
+/// wake up immediately when `isReady` becomes true instead of polling with `usleep`.
+nonisolated private final class ReadySignal: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var ready = false
+
+    func markReady() {
+        condition.lock()
+        ready = true
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    func wait(timeout: TimeInterval) {
+        let deadline = Date().addingTimeInterval(timeout)
+        condition.lock()
+        while !ready {
+            if !condition.wait(until: deadline) { break }
+        }
+        condition.unlock()
+    }
+}
+
 class FanController: ObservableObject {
     /// Auto until the person picks: it follows the heat, where a fixed
     /// Manual speed would hold the fans low under any load.
@@ -147,7 +170,20 @@ class FanController: ObservableObject {
     @Published var lastFailure: FanControlFailure?
     /// Whether FanMac knows the fans' limits and has applied the saved
     /// settings. A change made before then clamps to placeholder limits.
-    private(set) var isReady = false
+    private(set) var isReady = false {
+        didSet {
+            if isReady {
+                readySignal.markReady()
+            }
+        }
+    }
+    /// Thread-safe readiness barrier so `ControlServer` waits without polling.
+    private let readySignal = ReadySignal()
+
+    /// Blocks the calling (non-main) thread until `isReady` becomes true or `timeout` elapses.
+    nonisolated func waitUntilReady(timeout: TimeInterval) {
+        readySignal.wait(timeout: timeout)
+    }
     /// This Mac has no fans, so there is nothing to control.
     var hasNoFans: Bool { systemMonitor?.hasNoFans ?? false }
 
@@ -202,7 +238,7 @@ class FanController: ObservableObject {
     /// Hands the fans back if FanMac dies before it can (see FanReleaseWatchdog).
     private let releaseWatchdog = FanReleaseWatchdog()
 
-    private var smcHelperPath: String {
+    nonisolated private var smcHelperPath: String {
         PermissionsManager.helperPath
     }
 
@@ -550,12 +586,7 @@ class FanController: ObservableObject {
         isHandingBack = true
         applyQueue.async { [weak self] in
             guard let self = self else { return }
-            var failure: FanHelperFailure?
-            for i in 0..<n {
-                if let error = self.runHelper(["auto", "\(i)"], allowPrompt: allowPrompt), failure == nil {
-                    failure = error
-                }
-            }
+            let failure = self.runAutoAll(fanCount: n, allowPrompt: allowPrompt)
             DispatchQueue.main.async {
                 self.isHandingBack = false
                 if let failure {
@@ -630,16 +661,7 @@ class FanController: ObservableObject {
         // background queue and only touch @Published state back on main.
         applyQueue.async { [weak self] in
             guard let self = self else { return }
-            var failure: FanHelperFailure?
-            for (i, t) in targets.enumerated() {
-                let safe = max(FanRPMBounds.absoluteWriteMinRPM, min(FanRPMBounds.absoluteWriteMaxRPM, t))
-                if let error = self.runHelper(["set", "\(i)", "\(safe)"]), failure == nil {
-                    failure = error
-                }
-                // The password prompt was cancelled or refused: the next fan
-                // would only ask again.
-                if failure == .notAuthorized { break }
-            }
+            let failure = self.runSetTargets(targets)
             let parts = targets.enumerated().map { "F\($0.offset): \($0.element)" }.joined(separator: ", ")
             DispatchQueue.main.async {
                 self.writingTargets = nil
@@ -734,9 +756,63 @@ class FanController: ObservableObject {
         )
     }
 
+    /// Writes all fan targets in a single `sudo smc-helper set 0 r0 1 r1 ...`
+    /// invocation when talking to the real helper (halving sudo/PAM/SMC open
+    /// overhead and sharing one unlock window across all fans). Falls back to
+    /// per-fan calls if an injected test runner is present or if an older
+    /// installed helper rejects multi-fan arguments.
+    nonisolated private func runSetTargets(_ targets: [Int]) -> FanHelperFailure? {
+        let clamped = targets.map { max(FanRPMBounds.absoluteWriteMinRPM, min(FanRPMBounds.absoluteWriteMaxRPM, $0)) }
+        if helperRunner == nil, clamped.count > 1 {
+            var batchArgs = ["set"]
+            batchArgs.reserveCapacity(1 + clamped.count * 2)
+            for (i, safe) in clamped.enumerated() {
+                batchArgs.append("\(i)")
+                batchArgs.append("\(safe)")
+            }
+            let result = runHelper(batchArgs)
+            if result == nil || result == .helperMissing || result == .notAuthorized {
+                return result
+            }
+        }
+        var failure: FanHelperFailure?
+        for (i, safe) in clamped.enumerated() {
+            if let error = runHelper(["set", "\(i)", "\(safe)"]), failure == nil {
+                failure = error
+            }
+            // The password prompt was cancelled or refused: the next fan
+            // would only ask again.
+            if failure == .notAuthorized { break }
+        }
+        return failure
+    }
+
+    /// Hands all fans back to macOS in a single `sudo smc-helper auto 0 1 ...`
+    /// invocation when talking to the real helper, falling back per-fan for
+    /// tests or an older installed helper.
+    nonisolated private func runAutoAll(fanCount: Int, allowPrompt: Bool) -> FanHelperFailure? {
+        guard fanCount > 0 else { return nil }
+        if helperRunner == nil, fanCount > 1 {
+            var batchArgs = ["auto"]
+            batchArgs.reserveCapacity(1 + fanCount)
+            for i in 0..<fanCount { batchArgs.append("\(i)") }
+            let result = runHelper(batchArgs, allowPrompt: allowPrompt)
+            if result == nil || result == .helperMissing || result == .notAuthorized {
+                return result
+            }
+        }
+        var failure: FanHelperFailure?
+        for i in 0..<fanCount {
+            if let error = runHelper(["auto", "\(i)"], allowPrompt: allowPrompt), failure == nil {
+                failure = error
+            }
+        }
+        return failure
+    }
+
     /// Runs one helper command; returns nil on success, or why it failed.
     /// Once quitting closes the gate, speed writes are dropped and count as done.
-    private func runHelper(_ args: [String], allowPrompt: Bool = true) -> FanHelperFailure? {
+    nonisolated private func runHelper(_ args: [String], allowPrompt: Bool = true) -> FanHelperFailure? {
         guard helperGate.allows(args) else { return nil }
         if let helperRunner {
             return helperRunner(args, allowPrompt)
@@ -744,7 +820,7 @@ class FanController: ObservableObject {
         return runSmcHelper(args: args, allowPrompt: allowPrompt)
     }
 
-    private func runSmcHelper(args: [String], allowPrompt: Bool) -> FanHelperFailure? {
+    nonisolated private func runSmcHelper(args: [String], allowPrompt: Bool) -> FanHelperFailure? {
         let helperPath = smcHelperPath
 
         // Runs on a background queue — do not touch @Published here. Callers map
@@ -758,6 +834,7 @@ class FanController: ObservableObject {
         task.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
         task.arguments = ["-n", helperPath] + args
         task.environment = ["LANG": "C"]
+        task.standardOutput = FileHandle.nullDevice
         let stderrPipe = Pipe()
         task.standardError = stderrPipe
 
@@ -834,6 +911,7 @@ class FanController: ObservableObject {
                 guard let self, self.lastFailure?.reason != .notAuthorized else { return }
                 self.updateAutoControl()
             }
+            self.autoControlTimer?.tolerance = 0.5
             RunLoop.current.add(self.autoControlTimer!, forMode: .common)
         }
     }
@@ -969,12 +1047,12 @@ class FanController: ObservableObject {
 
         let fanCount = systemMonitor?.numberOfFans ?? 0
         applyQueue.async { [weak self] in
-            var handedBack = true
-            for i in 0..<fanCount {
-                if let error = self?.runHelper(["auto", "\(i)"], allowPrompt: false) {
-                    print("Fan Control: couldn’t return fan \(i) to macOS at quit: \(error)")
-                    handedBack = false
-                }
+            let handedBack: Bool
+            if let self, let error = self.runAutoAll(fanCount: fanCount, allowPrompt: false) {
+                print("Fan Control: couldn’t return fans to macOS at quit: \(error)")
+                handedBack = false
+            } else {
+                handedBack = true
             }
             // If a fan didn't come back, or the timeout lets FanMac exit
             // first, the watchdog tries again once FanMac is gone.

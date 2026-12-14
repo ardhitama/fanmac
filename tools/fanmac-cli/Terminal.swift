@@ -35,29 +35,35 @@ struct Palette {
     }
 
     let enabled: Bool
-    private let trueColor: Bool
+    private let prefixes: [Role: (plain: String, bold: String)]
 
     init(fd: Int32) {
         let term = getenv("TERM").map { String(cString: $0) } ?? ""
         enabled = isatty(fd) == 1 && getenv("NO_COLOR") == nil && term != "dumb"
         let colorTerm = getenv("COLORTERM").map { String(cString: $0) } ?? ""
-        trueColor = colorTerm.contains("truecolor") || colorTerm.contains("24bit")
+        let trueColor = colorTerm.contains("truecolor") || colorTerm.contains("24bit")
+        var table: [Role: (plain: String, bold: String)] = [:]
+        if enabled {
+            func colorCode(_ role: Role) -> String {
+                let (r, g, b) = role.rgb
+                if trueColor { return "38;2;\(r);\(g);\(b)" }
+                func level(_ v: UInt8) -> Int { Int((Double(v) / 255 * 5).rounded()) }
+                return "38;5;\(16 + 36 * level(r) + 6 * level(g) + level(b))"
+            }
+            for role in [Role.text, .secondary, .accent, .warning, .destructive] {
+                let code = colorCode(role)
+                table[role] = ("\u{1B}[\(code)m", "\u{1B}[1;\(code)m")
+            }
+        }
+        prefixes = table
     }
 
     func paint(_ text: String, _ role: Role?, bold: Bool = false) -> String {
         guard enabled, role != nil || bold else { return text }
-        var codes: [String] = []
-        if bold { codes.append("1") }
-        if let (r, g, b) = role?.rgb {
-            if trueColor {
-                codes.append("38;2;\(r);\(g);\(b)")
-            } else {
-                // Nearest colour in the xterm 6×6×6 cube.
-                func level(_ v: UInt8) -> Int { Int((Double(v) / 255 * 5).rounded()) }
-                codes.append("38;5;\(16 + 36 * level(r) + 6 * level(g) + level(b))")
-            }
+        if let role, let entry = prefixes[role] {
+            return "\(bold ? entry.bold : entry.plain)\(text)\u{1B}[0m"
         }
-        return "\u{1B}[\(codes.joined(separator: ";"))m\(text)\u{1B}[0m"
+        return "\u{1B}[1m\(text)\u{1B}[0m"
     }
 }
 
@@ -124,12 +130,19 @@ func terminalSize() -> (columns: Int, rows: Int) {
 }
 
 func writeOut(_ text: String) {
-    var bytes = Array(text.utf8)
-    var offset = 0
-    while offset < bytes.count {
-        let written = bytes.withUnsafeMutableBytes { write(STDOUT_FILENO, $0.baseAddress! + offset, $0.count - offset) }
-        if written <= 0 { return }
-        offset += written
+    var copy = text
+    copy.withUTF8 { buffer in
+        guard let base = buffer.baseAddress else { return }
+        var offset = 0
+        while offset < buffer.count {
+            let written = write(STDOUT_FILENO, base + offset, buffer.count - offset)
+            if written < 0 {
+                if errno == EINTR { continue }
+                return
+            }
+            if written == 0 { return }
+            offset += written
+        }
     }
 }
 

@@ -18,7 +18,7 @@ enum DevicePowerProfile: String, Equatable {
     case desktop
 }
 
-struct BatteryInfo {
+struct BatteryInfo: Equatable {
     var percentage: Int = 0
     var isCharging: Bool = false
     var isPluggedIn: Bool = false
@@ -83,6 +83,9 @@ class BatteryMonitor: ObservableObject {
     }
     
     private var timer: Timer?
+    /// Cached `AppleSmartBattery` IORegistry service handle to avoid repeating
+    /// `IOServiceGetMatchingService` on every poll.
+    private var smartBatteryService: io_service_t = 0
     
     init() {
         updateBatteryInfo()
@@ -94,12 +97,58 @@ class BatteryMonitor: ObservableObject {
         timer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
             self?.updateBatteryInfo()
         }
+        timer?.tolerance = 2.5
         RunLoop.current.add(timer!, forMode: .common)
     }
     
     func stopMonitoring() {
         timer?.invalidate()
         timer = nil
+    }
+
+    private func cachedSmartBatteryService() -> io_service_t {
+        if smartBatteryService != 0 {
+            return smartBatteryService
+        }
+        smartBatteryService = IOServiceGetMatchingService(
+            kIOMainPortDefault,
+            IOServiceMatching("AppleSmartBattery")
+        )
+        return smartBatteryService
+    }
+
+    /// Lightweight power-only read for `"power"` menu-bar mode: skips the
+    /// `IOPSCopyPowerSourcesInfo` (`powerd` XPC) round-trip and reads only the
+    /// telemetry/voltage/current keys from the cached `AppleSmartBattery` handle.
+    func refreshSystemPower() {
+        guard hasBattery else { return }
+        let service = cachedSmartBatteryService()
+        guard service != 0 else {
+            updateBatteryInfo()
+            return
+        }
+        func prop(_ key: CFString) -> Any? {
+            IORegistryEntryCreateCFProperty(service, key, kCFAllocatorDefault, 0)?.takeRetainedValue()
+        }
+        var updated = batteryInfo
+        if let telemetry = prop("PowerTelemetryData" as CFString) as? [String: Any] {
+            updated.systemLoadWatts = BatteryInfo.systemLoadWatts(telemetry: telemetry)
+        }
+        if let voltage = prop("Voltage" as CFString) as? Int {
+            updated.voltage = Double(voltage) / 1000.0
+        }
+        if let amperage = prop("InstantAmperage" as CFString) ?? prop("Amperage" as CFString) {
+            if let uint64Val = amperage as? UInt64 {
+                updated.amperage = Int(Int64(bitPattern: uint64Val))
+            } else if let int64Val = amperage as? Int64 {
+                updated.amperage = Int(int64Val)
+            } else if let nsNumber = amperage as? NSNumber {
+                updated.amperage = Int(nsNumber.int64Value)
+            }
+        }
+        if batteryInfo != updated {
+            batteryInfo = updated
+        }
     }
     
     /// Reads the battery and publishes it at once: the popover builds its
@@ -112,7 +161,7 @@ class BatteryMonitor: ObservableObject {
             IOPSGetPowerSourceDescription(snapshot, $0 as CFTypeRef).takeUnretainedValue() as? [String: Any]
         }
         guard let info = Self.internalBattery(in: descriptions) else {
-            hasBattery = false
+            if hasBattery { hasBattery = false }
             return
         }
 
@@ -140,8 +189,8 @@ class BatteryMonitor: ObservableObject {
         // Get detailed info from IORegistry
         getDetailedBatteryInfo(&newInfo)
 
-        batteryInfo = newInfo
-        hasBattery = true
+        if batteryInfo != newInfo { batteryInfo = newInfo }
+        if !hasBattery { hasBattery = true }
     }
 
     /// The Mac's own battery among its power sources. A UPS plugged into a
@@ -151,12 +200,11 @@ class BatteryMonitor: ObservableObject {
     }
 
     private func getDetailedBatteryInfo(_ info: inout BatteryInfo) {
-        // Read only the needed properties (copying all properties with
-        // IORegistryEntryCreateCFProperties serializes huge PortControllerInfo
-        // and IOReportLegend blobs and is ~3x slower).
-        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
+        // Read only the needed properties from the cached service handle
+        // (copying all properties with IORegistryEntryCreateCFProperties
+        // serializes huge PortControllerInfo and IOReportLegend blobs and is ~3x slower).
+        let service = cachedSmartBatteryService()
         guard service != 0 else { return }
-        defer { IOObjectRelease(service) }
 
         func prop(_ key: CFString) -> Any? {
             IORegistryEntryCreateCFProperty(service, key, kCFAllocatorDefault, 0)?.takeRetainedValue()
@@ -256,5 +304,9 @@ class BatteryMonitor: ObservableObject {
     
     deinit {
         stopMonitoring()
+        if smartBatteryService != 0 {
+            IOObjectRelease(smartBatteryService)
+            smartBatteryService = 0
+        }
     }
 }

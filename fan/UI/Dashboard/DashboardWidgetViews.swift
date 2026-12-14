@@ -96,57 +96,20 @@ struct AutoCurveGraph: View {
 
     private static let height: CGFloat = 56
     /// Keeps the line and the marker clear of the graph's edges.
-    private static let inset = FanMacSpacing.space2
-    private static let markerDiameter = FanMacSpacing.space4
+    fileprivate static let inset = FanMacSpacing.space2
+    fileprivate static let markerDiameter = FanMacSpacing.space4
 
     var body: some View {
         VStack(spacing: FanMacSpacing.space1) {
-            Canvas { context, size in
-                let plot = CGRect(origin: .zero, size: size).insetBy(dx: Self.inset, dy: Self.inset)
-                let range = TemperatureLevel.meterRange
-
-                var curve = Path()
-                for celsius in stride(from: range.lowerBound, through: range.upperBound, by: 1) {
-                    let point = self.point(celsius: celsius, in: plot)
-                    if curve.isEmpty { curve.move(to: point) } else { curve.addLine(to: point) }
-                }
-
-                // The hottest reading, in the text's tone: the grey accent sits at
-                // the curve's own tone, so the dot stands out by lightness. The
-                // line and the area stop short of it, leaving a ring of the card
-                // itself: a ring painted in the card's colour would show on a
-                // card the wallpaper tints.
-                let dot = temperature.map { temperature in
-                    let center = point(celsius: min(range.upperBound, max(range.lowerBound, temperature)), in: plot)
-                    let radius = Self.markerDiameter / 2
-                    return CGRect(x: center.x - radius, y: center.y - radius, width: Self.markerDiameter, height: Self.markerDiameter)
-                }
-                var underDot = context
-                if let dot {
-                    underDot.clip(
-                        to: Path(ellipseIn: dot.insetBy(dx: -FanMacSpacing.space1, dy: -FanMacSpacing.space1)),
-                        options: .inverse
-                    )
-                }
-
-                // The speed above the fans' minimum in the meters' track tone,
-                // so the curve reads as a level, as a meter's fill does.
-                var area = curve
-                area.addLine(to: CGPoint(x: plot.maxX, y: plot.maxY))
-                area.addLine(to: CGPoint(x: plot.minX, y: plot.maxY))
-                area.closeSubpath()
-                underDot.fill(area, with: .color(FanMacTheme.fill))
-
-                underDot.stroke(
-                    curve,
-                    with: .color(FanMacTheme.secondaryText),
-                    style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round)
-                )
-
-                if let dot {
-                    context.fill(Path(ellipseIn: dot), with: .color(FanMacTheme.text))
-                }
-            }
+            AutoCurveCanvas(
+                threshold: threshold,
+                response: response,
+                floorRPM: floorRPM,
+                ceilingRPM: ceilingRPM,
+                topRPM: topRPM,
+                temperature: temperature
+            )
+            .equatable()
             .frame(height: Self.height)
 
             HStack {
@@ -162,20 +125,103 @@ struct AutoCurveGraph: View {
         .accessibilityLabel("Auto curve")
         .accessibilityValue(summary)
     }
+}
 
-    private func point(celsius: Double, in plot: CGRect) -> CGPoint {
-        let level = FanCurve.level(
-            temperature: celsius,
-            threshold: threshold,
-            response: response,
-            floorRPM: floorRPM,
-            ceilingRPM: ceilingRPM,
-            topRPM: topRPM
-        )
-        return CGPoint(
-            x: plot.minX + plot.width * TemperatureLevel.meterFraction(celsius),
-            y: plot.maxY - plot.height * level
-        )
+/// Equatable canvas so SwiftUI skips redrawing and recomputing curve points
+/// whenever temperature rounds to the same 0.5 °C visual step and curve
+/// parameters are unchanged.
+private struct AutoCurveCanvas: View, Equatable {
+    let threshold: Double
+    let response: Double
+    let floorRPM: Int
+    let ceilingRPM: Int
+    let topRPM: Int
+    let temperature: Double?
+
+    static func == (lhs: AutoCurveCanvas, rhs: AutoCurveCanvas) -> Bool {
+        lhs.threshold == rhs.threshold
+            && lhs.response == rhs.response
+            && lhs.floorRPM == rhs.floorRPM
+            && lhs.ceilingRPM == rhs.ceilingRPM
+            && lhs.topRPM == rhs.topRPM
+            && lhs.quantizedTemp == rhs.quantizedTemp
+    }
+
+    private var quantizedTemp: Int? {
+        temperature.map { Int(($0 * 2).rounded()) }
+    }
+
+    var body: some View {
+        Canvas { context, size in
+            let plot = CGRect(origin: .zero, size: size).insetBy(
+                dx: AutoCurveGraph.inset,
+                dy: AutoCurveGraph.inset
+            )
+            let range = TemperatureLevel.meterRange
+
+            var curve = Path()
+            for celsius in stride(from: range.lowerBound, through: range.upperBound, by: 1) {
+                let level = FanCurve.level(
+                    temperature: celsius,
+                    threshold: threshold,
+                    response: response,
+                    floorRPM: floorRPM,
+                    ceilingRPM: ceilingRPM,
+                    topRPM: topRPM
+                )
+                let pt = CGPoint(
+                    x: plot.minX + plot.width * TemperatureLevel.meterFraction(celsius),
+                    y: plot.maxY - plot.height * level
+                )
+                if curve.isEmpty { curve.move(to: pt) } else { curve.addLine(to: pt) }
+            }
+
+            let dot = temperature.map { temp -> CGRect in
+                let clamped = min(range.upperBound, max(range.lowerBound, temp))
+                let level = FanCurve.level(
+                    temperature: clamped,
+                    threshold: threshold,
+                    response: response,
+                    floorRPM: floorRPM,
+                    ceilingRPM: ceilingRPM,
+                    topRPM: topRPM
+                )
+                let center = CGPoint(
+                    x: plot.minX + plot.width * TemperatureLevel.meterFraction(clamped),
+                    y: plot.maxY - plot.height * level
+                )
+                let radius = AutoCurveGraph.markerDiameter / 2
+                return CGRect(
+                    x: center.x - radius,
+                    y: center.y - radius,
+                    width: AutoCurveGraph.markerDiameter,
+                    height: AutoCurveGraph.markerDiameter
+                )
+            }
+            var underDot = context
+            if let dot {
+                underDot.clip(
+                    to: Path(ellipseIn: dot.insetBy(dx: -FanMacSpacing.space1, dy: -FanMacSpacing.space1)),
+                    options: .inverse
+                )
+            }
+
+            var area = curve
+            area.addLine(to: CGPoint(x: plot.maxX, y: plot.maxY))
+            area.addLine(to: CGPoint(x: plot.minX, y: plot.maxY))
+            area.closeSubpath()
+            underDot.fill(area, with: .color(FanMacTheme.fill))
+
+            underDot.stroke(
+                curve,
+                with: .color(FanMacTheme.secondaryText),
+                style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round)
+            )
+
+            if let dot {
+                context.fill(Path(ellipseIn: dot), with: .color(FanMacTheme.text))
+            }
+        }
     }
 }
 

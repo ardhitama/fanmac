@@ -91,7 +91,11 @@ struct DashboardGridView: View {
                 rowToolbar(row)
             }
 
-            ForEach(DashboardLayoutEngine.renderSegments(for: row)) { segment in
+            let segments = DashboardLayoutEngine.renderSegments(for: row)
+            ForEach(isEditing ? segments : segments.filter {
+                if case .dropZone = $0 { return false }
+                return true
+            }) { segment in
                 switch segment {
                 case .dropZone(let index):
                     dropZone(row: row, index: index)
@@ -144,7 +148,7 @@ struct DashboardGridView: View {
             }
         }
         .contentShape(Rectangle())
-        .trackWidgetFrame(id: widget.id, in: gridSpace)
+        .modifier(ConditionalWidgetFrameTracker(enabled: isEditing, id: widget.id, coordinateSpace: gridSpace))
         .highPriorityGesture(isEditing ? dragGesture(for: widget, in: row) : nil)
     }
 
@@ -287,5 +291,21 @@ struct DashboardGridView: View {
                 .frame(maxWidth: .infinity)
         }
         .buttonStyle(.bordered)
+    }
+}
+
+/// Only attaches the `GeometryReader` + preference reporter while editing, so
+/// normal 2-second sensor ticks never trigger widget-frame preference churn.
+private struct ConditionalWidgetFrameTracker: ViewModifier {
+    let enabled: Bool
+    let id: UUID
+    let coordinateSpace: CoordinateSpace
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.trackWidgetFrame(id: id, in: coordinateSpace)
+        } else {
+            content
+        }
     }
 }

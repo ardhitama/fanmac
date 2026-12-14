@@ -185,44 +185,51 @@ kern_return_t SMCReadKey(UInt32Char_t key, SMCVal_t *val, io_connect_t conn)
     return kIOReturnSuccess;
 }
 
-kern_return_t SMCWriteKey(SMCVal_t writeVal, io_connect_t conn)
+// Write bytes directly when dataSize is already known, avoiding an extra
+// SMCReadKey (2 kernel traps: READ_KEYINFO + READ_BYTES) per write.
+static kern_return_t SMCWriteKeyDirect(UInt32 keyCode, const UInt8 *bytes, UInt32 dataSize, io_connect_t conn)
 {
-    kern_return_t result;
-    SMCKeyData_t  inputStructure;
-    SMCKeyData_t  outputStructure;
-    SMCVal_t      readVal;
-    
-    // First read to get dataSize
-    result = SMCReadKey(writeVal.key, &readVal, conn);
-    if (result != kIOReturnSuccess)
-    {
-        fprintf(stderr, "Error: SMCReadKey failed for %s: %08x\n", writeVal.key, result);
-        return result;
-    }
-    
-    if (readVal.dataSize != writeVal.dataSize)
-    {
-        fprintf(stderr, "Error: dataSize mismatch (read=%u, write=%u)\n", readVal.dataSize, writeVal.dataSize);
-        return kIOReturnError;
-    }
-    
+    SMCKeyData_t inputStructure;
+    SMCKeyData_t outputStructure;
+
     memset(&inputStructure, 0, sizeof(SMCKeyData_t));
     memset(&outputStructure, 0, sizeof(SMCKeyData_t));
-    
-    inputStructure.key = _strtoul(writeVal.key, 4, 16);
+
+    inputStructure.key = keyCode;
     inputStructure.data8 = SMC_CMD_WRITE_BYTES;
-    inputStructure.keyInfo.dataSize = writeVal.dataSize;
-    memcpy(inputStructure.bytes, writeVal.bytes, sizeof(writeVal.bytes));
-    
-    result = SMCCall(KERNEL_INDEX_SMC, &inputStructure, &outputStructure, conn);
+    inputStructure.keyInfo.dataSize = dataSize;
+    memcpy(inputStructure.bytes, bytes, dataSize < sizeof(inputStructure.bytes) ? dataSize : sizeof(inputStructure.bytes));
+
+    kern_return_t result = SMCCall(KERNEL_INDEX_SMC, &inputStructure, &outputStructure, conn);
     if (result != kIOReturnSuccess || outputStructure.result != 0)
     {
         fprintf(stderr, "Error: SMCCall write failed: kr=%08x smc=0x%02x\n",
                 result, (unsigned char)outputStructure.result);
         return result != kIOReturnSuccess ? result : kIOReturnError;
     }
-    
+
     return kIOReturnSuccess;
+}
+
+kern_return_t SMCWriteKey(SMCVal_t writeVal, io_connect_t conn)
+{
+    SMCVal_t readVal;
+
+    // First read to verify dataSize
+    kern_return_t result = SMCReadKey(writeVal.key, &readVal, conn);
+    if (result != kIOReturnSuccess)
+    {
+        fprintf(stderr, "Error: SMCReadKey failed for %s: %08x\n", writeVal.key, result);
+        return result;
+    }
+
+    if (readVal.dataSize != writeVal.dataSize)
+    {
+        fprintf(stderr, "Error: dataSize mismatch (read=%u, write=%u)\n", readVal.dataSize, writeVal.dataSize);
+        return kIOReturnError;
+    }
+
+    return SMCWriteKeyDirect(_strtoul(writeVal.key, 4, 16), (const UInt8 *)writeVal.bytes, writeVal.dataSize, conn);
 }
 
 #pragma mark - Fan Control Functions
@@ -244,11 +251,22 @@ int getFanCount(io_connect_t conn)
 // Taking a fan off macOS's control needs a fan the SMC counts. Handing one
 // back stays possible when the count can't be read, so a failed read never
 // keeps a fan out of macOS's hands.
+static int cachedFanCount(io_connect_t conn)
+{
+    static int checked = 0, count = -1;
+    if (!checked)
+    {
+        count = getFanCount(conn);
+        checked = 1;
+    }
+    return count;
+}
+
 static int validFan(int fanNum, int handingBack, io_connect_t conn)
 {
     if (fanNum < 0)
         return 0;
-    int n = getFanCount(conn);
+    int n = cachedFanCount(conn);
     if (n < 0)
         return handingBack && fanNum < 8;
     return fanNum < n && fanNum < 10;
@@ -359,11 +377,73 @@ static int readFanModeRaw(int fanNum, io_connect_t conn)
 
 static int otherManualFanExists(int excludingFan, io_connect_t conn)
 {
-    int fans = getFanCount(conn);
+    int fans = cachedFanCount(conn);
     for (int i = 0; i < fans && i < 10; i++)
         if (i != excludingFan && readFanModeRaw(i, conn) == 1)
             return 1;
     return 0;
+}
+
+// Unlock one or more fans in parallel so multi-fan Macs pay one 200 ms (or
+// Ftst) verification window instead of N sequential windows.
+static kern_return_t unlockFansManualBatch(const int *fans, int count, io_connect_t conn)
+{
+    if (count <= 0)
+        return kIOReturnSuccess;
+
+    int pending[10];
+    int pendingCount = 0;
+    for (int i = 0; i < count && pendingCount < 10; i++)
+    {
+        if (readFanModeRaw(fans[i], conn) != 1)
+            pending[pendingCount++] = fans[i];
+    }
+    if (pendingCount == 0)
+        return kIOReturnSuccess;
+
+    // Phase 1: direct mode=1 write to every non-manual fan, then one shared 0.2 s check.
+    for (int i = 0; i < pendingCount; i++)
+        writeFanModeRaw(pending[i], 1, conn);
+    usleep(200000);
+
+    int remaining[10];
+    int remainingCount = 0;
+    for (int i = 0; i < pendingCount; i++)
+    {
+        if (readFanModeRaw(pending[i], conn) != 1)
+            remaining[remainingCount++] = pending[i];
+    }
+    if (remainingCount == 0)
+        return kIOReturnSuccess;
+
+    // Phase 2: thermalmonitord is holding system mode. Raise Ftst once, then
+    // retry remaining fans together until all hold.
+    if (ftstAvailable(conn))
+    {
+        writeFtst(1, conn);
+        usleep(500000);
+        for (int attempt = 0; attempt < 100; attempt++)
+        {
+            for (int i = 0; i < remainingCount; i++)
+                writeFanModeRaw(remaining[i], 1, conn);
+            usleep(100000);
+
+            int stillCount = 0;
+            for (int i = 0; i < remainingCount; i++)
+            {
+                if (readFanModeRaw(remaining[i], conn) != 1)
+                    remaining[stillCount++] = remaining[i];
+            }
+            remainingCount = stillCount;
+            if (remainingCount == 0)
+                return kIOReturnSuccess;
+        }
+
+        if (!otherManualFanExists(-1, conn))
+            writeFtst(0, conn);
+    }
+
+    return kIOReturnError;
 }
 
 // Take manual control of a fan so F%dTg writes stick, at any temperature.
@@ -409,37 +489,23 @@ kern_return_t unlockFanManual(int fanNum, io_connect_t conn)
 
 kern_return_t setFanMode(int fanNum, int mode, io_connect_t conn)
 {
-    SMCVal_t val;
     char key[8];
     fanModeKey(key, fanNum, conn);
+    UInt32 keyCode = _strtoul(key, 4, 16);
 
-    kern_return_t result = SMCReadKey(key, &val, conn);
-    if (result != kIOReturnSuccess)
+    SMCKeyData_keyInfo_t ki;
+    if (SMCGetKeyInfo(keyCode, &ki, conn) != kIOReturnSuccess || ki.dataSize != 1)
     {
         // mode key might not exist on some systems
-        return kIOReturnSuccess; // Not an error, just skip
+        return kIOReturnSuccess;
     }
 
-    if (val.dataSize == 1)
-    {
-        val.bytes[0] = (UInt8)mode;
-        sprintf(val.key, "%s", key);
-        result = SMCWriteKey(val, conn);
-    }
-
-    return result;
+    UInt8 byte = (UInt8)mode;
+    return SMCWriteKeyDirect(keyCode, &byte, 1, conn);
 }
 
-kern_return_t setFanSpeed(int fanNum, int speed, io_connect_t conn)
+static kern_return_t writeFanTargetDirect(int fanNum, int speed, int alreadyManual, io_connect_t conn)
 {
-    SMCVal_t val;
-    char key[8];
-
-    // Clamp to the fan's own reported envelope so a bad caller can't push a
-    // nonsense target through the root helper. F{n}Mn/F{n}Mx are the hardware
-    // floor and ceiling. The floor matters most: manual mode may also suppress
-    // thermalmonitord (Ftst), so a 0 RPM target would leave the fan stopped.
-    // Fallbacks match the app's FanRPMBounds when a key is unreadable.
     float fmin = getFanMinSpeed(fanNum, conn);
     float fmax = getFanMaxSpeed(fanNum, conn);
     int floorRPM = fmin > 0 ? (int)fmin : 1000;
@@ -449,6 +515,40 @@ kern_return_t setFanSpeed(int fanNum, int speed, io_connect_t conn)
     if (speed > ceilingRPM)
         speed = ceilingRPM;
 
+    char key[8];
+    snprintf(key, sizeof key, "F%dTg", fanNum);
+    UInt32 keyCode = _strtoul(key, 4, 16);
+
+    SMCKeyData_keyInfo_t ki;
+    if (SMCGetKeyInfo(keyCode, &ki, conn) != kIOReturnSuccess)
+    {
+        fprintf(stderr, "Error: Cannot read key info for %s\n", key);
+        return kIOReturnError;
+    }
+
+    char dataType[5];
+    _ultostr(dataType, ki.dataType);
+    if (strcmp(dataType, DATATYPE_FLT) != 0 || ki.dataSize != 4)
+    {
+        fprintf(stderr, "Error: Unknown type %s for %s\n", dataType, key);
+        return kIOReturnError;
+    }
+
+    UInt8 bytes[4];
+    float fspeed = (float)speed;
+    memcpy(bytes, &fspeed, sizeof(float));
+
+    kern_return_t result = SMCWriteKeyDirect(keyCode, bytes, 4, conn);
+    if (result != kIOReturnSuccess && alreadyManual)
+    {
+        if (unlockFanManual(fanNum, conn) == kIOReturnSuccess)
+            result = SMCWriteKeyDirect(keyCode, bytes, 4, conn);
+    }
+    return result;
+}
+
+kern_return_t setFanSpeed(int fanNum, int speed, io_connect_t conn)
+{
     // Fast path: if the fan is already in manual mode, skip the 200 ms unlock
     // verification sleep and write F%dTg directly; fall back to unlockFanManual
     // if the fan is not manual or if the firmware rejects the write.
@@ -459,37 +559,49 @@ kern_return_t setFanSpeed(int fanNum, int speed, io_connect_t conn)
         return kIOReturnError;
     }
 
-    // Then set target speed using F{n}Tg
-    snprintf(key, sizeof key, "F%dTg", fanNum);
-    
-    kern_return_t result = SMCReadKey(key, &val, conn);
-    if (result != kIOReturnSuccess)
+    return writeFanTargetDirect(fanNum, speed, alreadyManual, conn);
+}
+
+static kern_return_t setFansSpeedBatch(const int *fans, const int *speeds, int count, io_connect_t conn)
+{
+    int wasManual[10];
+    int needUnlock[10];
+    int needUnlockCount = 0;
+    for (int i = 0; i < count && i < 10; i++)
     {
-        fprintf(stderr, "Error: Cannot read %s\n", key);
-        return result;
+        wasManual[i] = (readFanModeRaw(fans[i], conn) == 1);
+        if (!wasManual[i])
+            needUnlock[needUnlockCount++] = fans[i];
     }
-    
-    // Encode float target speed (Apple Silicon)
-    if (strcmp(val.dataType, DATATYPE_FLT) == 0 && val.dataSize == 4)
+
+    if (needUnlockCount > 0 && unlockFansManualBatch(needUnlock, needUnlockCount, conn) != kIOReturnSuccess)
     {
-        float fspeed = (float)speed;
-        memcpy(val.bytes, &fspeed, sizeof(float));
-    }
-    else
-    {
-        fprintf(stderr, "Error: Unknown type %s for %s\n", val.dataType, key);
+        fprintf(stderr, "Error: could not take manual control of fans\n");
         return kIOReturnError;
     }
-    
-    sprintf(val.key, "%s", key);
-    
-    result = SMCWriteKey(val, conn);
-    if (result != kIOReturnSuccess && alreadyManual)
+
+    kern_return_t firstErr = kIOReturnSuccess;
+    for (int i = 0; i < count && i < 10; i++)
     {
-        if (unlockFanManual(fanNum, conn) == kIOReturnSuccess)
-            result = SMCWriteKey(val, conn);
+        kern_return_t r = writeFanTargetDirect(fans[i], speeds[i], wasManual[i], conn);
+        if (r != kIOReturnSuccess && firstErr == kIOReturnSuccess)
+            firstErr = r;
     }
-    return result;
+    return firstErr;
+}
+
+static kern_return_t setFansAutoBatch(const int *fans, int count, io_connect_t conn)
+{
+    kern_return_t firstErr = kIOReturnSuccess;
+    for (int i = 0; i < count && i < 10; i++)
+    {
+        kern_return_t r = setFanMode(fans[i], 0, conn);
+        if (r != kIOReturnSuccess && firstErr == kIOReturnSuccess)
+            firstErr = r;
+    }
+    if (ftstAvailable(conn) && !otherManualFanExists(-1, conn))
+        writeFtst(0, conn);
+    return firstErr;
 }
 
 kern_return_t setFanAuto(int fanNum, io_connect_t conn)
@@ -549,9 +661,9 @@ void usage(const char *prog)
 {
     printf("SMC Fan Control Helper\n");
     printf("Usage:\n");
-    printf("  %s info                     - Show fan information\n", prog);
-    printf("  %s set <FAN#> <RPM>         - Set fan target speed (forced mode)\n", prog);
-    printf("  %s auto <FAN#>              - Set fan back to automatic mode\n", prog);
+    printf("  %s info                               - Show fan information\n", prog);
+    printf("  %s set <FAN#> <RPM> [<FAN#> <RPM>...] - Set fan target speed(s)\n", prog);
+    printf("  %s auto <FAN#> [<FAN#>...]            - Set fan(s) back to automatic mode\n", prog);
     printf("\n");
     printf("Examples:\n");
     printf("  %s set 0 3500               - Set fan 0 to 3500 RPM\n", prog);
@@ -596,84 +708,80 @@ int main(int argc, char *argv[])
     }
     else if (strcmp(cmd, "set") == 0)
     {
-        if (argc < 4)
+        int pairArgs = argc - 2;
+        if (pairArgs < 2 || (pairArgs % 2) != 0 || pairArgs > 20)
         {
-            fprintf(stderr, "Error: specify fan number and speed\n");
-            fprintf(stderr, "Usage: %s set <FAN#> <RPM>\n", argv[0]);
+            fprintf(stderr, "Error: specify one or more <FAN#> <RPM> pairs\n");
+            fprintf(stderr, "Usage: %s set <FAN#> <RPM> [<FAN#> <RPM>...]\n", argv[0]);
             SMCClose(g_conn);
             return 1;
         }
-        int fanNum = 0, speed = 0;
-        if (!parseIntArg(argv[2], &fanNum) || !parseIntArg(argv[3], &speed))
+        int pairCount = pairArgs / 2;
+        int fans[10];
+        int speeds[10];
+        for (int i = 0; i < pairCount; i++)
         {
-            fprintf(stderr, "Error: fan number and speed must be integers\n");
-            SMCClose(g_conn);
-            return 1;
+            if (!parseIntArg(argv[2 + i * 2], &fans[i]) || !parseIntArg(argv[3 + i * 2], &speeds[i]))
+            {
+                fprintf(stderr, "Error: fan number and speed must be integers\n");
+                SMCClose(g_conn);
+                return 1;
+            }
+            if (!validFan(fans[i], 0, g_conn))
+            {
+                fprintf(stderr, "Error: fan %d out of range (have %d fans)\n", fans[i], cachedFanCount(g_conn));
+                SMCClose(g_conn);
+                return 1;
+            }
         }
 
-        if (!validFan(fanNum, 0, g_conn))
-        {
-            fprintf(stderr, "Error: fan %d out of range (have %d fans)\n", fanNum, getFanCount(g_conn));
-            SMCClose(g_conn);
-            return 1;
-        }
-
-        printf("Setting fan %d to %d RPM (forced mode)...\n", fanNum, speed);
-        result = setFanSpeed(fanNum, speed, g_conn);
-        if (result == kIOReturnSuccess)
-        {
-            printf("Success!\n");
-            // Verify
-            float current = getFanSpeed(fanNum, g_conn);
-            SMCVal_t val;
-            char key[8];
-            snprintf(key, sizeof key, "F%dTg", fanNum);
-            SMCReadKey(key, &val, g_conn);
-            printf("Target speed: %.0f RPM\n", getFloatFromVal(val));
-            printf("Current speed: %.0f RPM\n", current);
-        }
+        if (pairCount == 1)
+            result = setFanSpeed(fans[0], speeds[0], g_conn);
         else
+            result = setFansSpeedBatch(fans, speeds, pairCount, g_conn);
+
+        if (result != kIOReturnSuccess)
         {
             fprintf(stderr, "Error: Failed to set fan speed: %08x\n", result);
             if (result == kIOReturnNotPrivileged)
-            {
                 fprintf(stderr, "Hint: Run with sudo for privileged operations\n");
-            }
             SMCClose(g_conn);
             return 1;
         }
     }
     else if (strcmp(cmd, "auto") == 0)
     {
-        if (argc < 3)
+        int fanArgs = argc - 2;
+        if (fanArgs < 1 || fanArgs > 10)
         {
-            fprintf(stderr, "Error: specify fan number\n");
-            fprintf(stderr, "Usage: %s auto <FAN#>\n", argv[0]);
+            fprintf(stderr, "Error: specify one or more fan numbers\n");
+            fprintf(stderr, "Usage: %s auto <FAN#> [<FAN#>...]\n", argv[0]);
             SMCClose(g_conn);
             return 1;
         }
-        int fanNum = 0;
-        if (!parseIntArg(argv[2], &fanNum))
+        int fans[10];
+        for (int i = 0; i < fanArgs; i++)
         {
-            fprintf(stderr, "Error: fan number must be an integer\n");
-            SMCClose(g_conn);
-            return 1;
+            if (!parseIntArg(argv[2 + i], &fans[i]))
+            {
+                fprintf(stderr, "Error: fan number must be an integer\n");
+                SMCClose(g_conn);
+                return 1;
+            }
+            if (!validFan(fans[i], 1, g_conn))
+            {
+                fprintf(stderr, "Error: fan %d out of range (have %d fans)\n", fans[i], cachedFanCount(g_conn));
+                SMCClose(g_conn);
+                return 1;
+            }
         }
 
-        if (!validFan(fanNum, 1, g_conn))
-        {
-            fprintf(stderr, "Error: fan %d out of range (have %d fans)\n", fanNum, getFanCount(g_conn));
-            SMCClose(g_conn);
-            return 1;
-        }
-
-        printf("Setting fan %d to automatic mode...\n", fanNum);
-        result = setFanAuto(fanNum, g_conn);
-        if (result == kIOReturnSuccess)
-        {
-            printf("Success! Fan %d is now in automatic mode.\n", fanNum);
-        }
+        if (fanArgs == 1)
+            result = setFanAuto(fans[0], g_conn);
         else
+            result = setFansAutoBatch(fans, fanArgs, g_conn);
+
+        if (result != kIOReturnSuccess)
         {
             fprintf(stderr, "Error: Failed to set fan mode: %08x\n", result);
             SMCClose(g_conn);

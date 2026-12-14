@@ -2,6 +2,15 @@
 
 All notable changes to FanMac will be documented in this file.
 
+## [1.0.8] - 2026-12-14
+
+### Performance
+- **Batched multi-fan `smc-helper` writes and hand-backs**: sets and hands back all fans in a single `sudo smc-helper` invocation with parallel manual-mode unlock and direct SMC key writes, halving privileged process spawns and cutting redundant SMC kernel traps (prompts once to **Update Helper** on upgrade).
+- **Lower idle CPU and battery wakeups**: removed `AppDelegate.iconUpdateTimer`, runs `StatusBarManager`'s power timer only while in `"power"` mode, added `Timer.tolerance` coalescing across all repeating timers, cached `AppleSmartBattery`'s IORegistry handle with a lightweight power-only read (~11× faster in `"power"` menu-bar mode), and made `BatteryInfo` `Equatable`.
+- **Faster sensor polling and view-model dispatch**: compacts discovered CPU/GPU SMC sensors into dense arrays after the first poll, uses monotonic uptime for GPU power-gate smoothing, and removes redundant main-queue Combine hops per sensor property.
+- **Zero idle `ControlServer` thread**: replaced the parked `accept()` thread with `DispatchSource.makeReadSource`, replaced the 50 ms cold-start `usleep` poll with a condition signal, and reused JSON encoders/decoders.
+- **Leaner popover and `fanmac` CLI**: skips `GeometryReader` frame tracking and drop zones while not editing widgets, skips redundant `AutoCurveGraph` curve recomputes via `.equatable()`, cuts `fanmac watch` idle wakeups ~8× via deadline-driven `poll`, precomputes ANSI prefixes, and uses zero-copy UTF-8 terminal writes.
+
 ## [1.0.7] - 2026-12-14
 
 ### Fixes

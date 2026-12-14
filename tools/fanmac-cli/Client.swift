@@ -23,6 +23,8 @@ enum Client {
     /// FanMac.app's bundle identifier, for `open` when this command runs
     /// outside the app bundle (a development build).
     private static let appBundleIdentifier = "com.ardhitama.fanmac.app"
+    private static let encoder = JSONEncoder()
+    private static let decoder = JSONDecoder()
 
     /// Sends one request and returns FanMac's answer.
     static func send(_ request: FanMacControl.Request) throws -> FanMacControl.Response {
@@ -32,10 +34,10 @@ enum Client {
         var timeout = timeval(tv_sec: 5, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
 
-        guard let data = try? JSONEncoder().encode(request),
+        guard let data = try? encoder.encode(request),
               FanMacControl.writeMessage(data, to: fd),
               let reply = FanMacControl.readMessage(from: fd),
-              let response = try? JSONDecoder().decode(FanMacControl.Response.self, from: reply)
+              let response = try? decoder.decode(FanMacControl.Response.self, from: reply)
         else { throw ClientError.noAnswer }
         return response
     }
@@ -77,7 +79,7 @@ enum Client {
                 close(fd)
                 return true
             }
-            usleep(200_000)
+            usleep(50_000)
         }
         return false
     }

@@ -20,6 +20,8 @@ final class ControlServer {
     private let permissions = PermissionsManager.shared
     private let socketPath = FanMacControl.socketURL.path
     private var listenSocket: Int32 = -1
+    private var acceptSource: DispatchSourceRead?
+    private let acceptQueue = DispatchQueue(label: "com.fanmac.control-server", qos: .utility)
 
     init(viewModel: FanControlViewModel) {
         self.viewModel = viewModel
@@ -60,24 +62,22 @@ final class ControlServer {
             unlink(socketPath)
             return
         }
+        // Non-blocking listen socket so DispatchSource can drain pending accepts
+        // with zero permanently parked idle OS threads.
+        let flags = fcntl(fd, F_GETFL, 0)
+        if flags >= 0 {
+            _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        }
         listenSocket = fd
 
-        // Requests arrive on the server thread; the view model lives on main.
+        // Requests arrive on the serial acceptQueue; the view model lives on main.
+        let controller = viewModel.fanController
         let handler: @Sendable (Request) -> Response = { [weak self] request in
             // `fanmac` starts FanMac and sends its change at once, before
-            // FanMac has read the fans. Applied then, a speed would clamp to
-            // placeholder limits and the answer would say macOS controls the
-            // fans, so a change waits for FanMac to be ready: until it has
-            // read the fans, or found that the Mac has none. The wait is
-            // bounded because an SMC that never answers leaves FanMac
-            // waiting; `fanmac` waits 5 s.
+            // FanMac has read the fans. Wait on the condition barrier instead
+            // of busy-waiting with usleep.
             if request.command != .status {
-                let deadline = Date().addingTimeInterval(3)
-                while Date() < deadline, !DispatchQueue.main.sync(execute: {
-                    MainActor.assumeIsolated { self?.viewModel.fanController.isReady ?? true }
-                }) {
-                    usleep(50_000)
-                }
+                controller.waitUntilReady(timeout: 3)
             }
             return DispatchQueue.main.sync {
                 MainActor.assumeIsolated {
@@ -85,36 +85,44 @@ final class ControlServer {
                 }
             }
         }
-        Thread.detachNewThread {
-            Self.acceptLoop(fd, handler: handler)
+
+        let decoder = JSONDecoder()
+        let encoder = JSONEncoder()
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: acceptQueue)
+        source.setEventHandler {
+            while true {
+                let client = accept(fd, nil, nil)
+                if client < 0 {
+                    if errno == EINTR { continue }
+                    break // EAGAIN/EWOULDBLOCK or socket closed
+                }
+                Self.serve(client, decoder: decoder, encoder: encoder, handler: handler)
+                close(client)
+            }
         }
+        source.setCancelHandler {
+            close(fd)
+        }
+        acceptSource = source
+        source.resume()
         print("ControlServer: listening on \(socketPath)")
     }
 
     func stop() {
         guard listenSocket >= 0 else { return }
-        close(listenSocket)
         listenSocket = -1
+        acceptSource?.cancel()
+        acceptSource = nil
         unlink(socketPath)
     }
 
-    // MARK: - Socket thread
-
-    nonisolated private static func acceptLoop(_ fd: Int32, handler: @Sendable (Request) -> Response) {
-        while true {
-            let client = accept(fd, nil, nil)
-            if client < 0 {
-                if errno == EINTR { continue }
-                return // stop() closed the socket
-            }
-            serve(client, handler: handler)
-            close(client)
-        }
-    }
+    // MARK: - Socket handling
 
     /// Answers one client. Internal so tests can serve a socket directly.
     nonisolated static func serve(
         _ client: Int32,
+        decoder: JSONDecoder = JSONDecoder(),
+        encoder: JSONEncoder = JSONEncoder(),
         handler: @Sendable (FanMacControl.Request) -> FanMacControl.Response
     ) {
         // The socket is already private to this user; check the peer anyway.
@@ -133,12 +141,12 @@ final class ControlServer {
 
         let response: Response
         if let message = FanMacControl.readMessage(from: client),
-           let request = try? JSONDecoder().decode(Request.self, from: message) {
+           let request = try? decoder.decode(Request.self, from: message) {
             response = handler(request)
         } else {
             response = Response(status: nil, error: "FanMac couldn’t read the request. Update fanmac and FanMac to the same version.")
         }
-        if let data = try? JSONEncoder().encode(response) {
+        if let data = try? encoder.encode(response) {
             FanMacControl.writeMessage(data, to: client)
         }
     }

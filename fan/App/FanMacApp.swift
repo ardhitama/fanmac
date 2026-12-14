@@ -18,7 +18,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusBarManager: StatusBarManager?
     var viewModel: FanControlViewModel?
     private var controlServer: ControlServer?
-    private var iconUpdateTimer: Timer?
     private var displayModeObserver: NSObjectProtocol?
     private var menuBarVisibilityObserver: NSObjectProtocol?
     private var terminationSignalSources: [DispatchSourceSignal] = []
@@ -176,17 +175,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func initializeMonitoring() {
         guard let viewModel else { return }
-        viewModel.startMonitoring()
-        startIconUpdateTimer()
-    }
-
-    private func startIconUpdateTimer() {
-        iconUpdateTimer?.invalidate()
-        iconUpdateTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
-            // The timer runs on the main run loop.
-            MainActor.assumeIsolated { self?.updateStatusBarIcon() }
+        // Push status-bar updates directly on each sensor poll instead of
+        // running a separate 3-second polling timer.
+        viewModel.onReadingsUpdated = { [weak self] in
+            self?.updateStatusBarIcon()
         }
-        RunLoop.current.add(iconUpdateTimer!, forMode: .common)
+        viewModel.startMonitoring()
         updateStatusBarIcon()
     }
 
@@ -252,7 +246,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         controlServer?.stop()
-        iconUpdateTimer?.invalidate()
+        viewModel?.onReadingsUpdated = nil
         viewModel?.stopMonitoring()
 
         if let observer = displayModeObserver {
