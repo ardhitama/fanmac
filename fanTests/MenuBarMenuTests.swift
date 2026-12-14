@@ -376,4 +376,105 @@ final class MenuBarMenuTests: XCTestCase {
             .showPopover
         )
     }
+
+    /// Regression test for `right click -> left click -> left click`:
+    /// firing `showMenu()` on `rightMouseUp` (never synchronously inside a
+    /// `mouseDown` tracking loop) ensures dismissing the context menu with a
+    /// left click leaves `NSStatusBarButton` ready to handle the very next
+    /// left click without eating it.
+    @MainActor
+    func testRightClickThenLeftClickLeavesButtonReadyForNextLeftClick() throws {
+        _ = NSApplication.shared
+
+        final class Harness: NSObject {
+            let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+            var leftClicks = 0
+            var menuOpened = 0
+
+            override init() {
+                super.init()
+                guard let button = item.button else { return }
+                button.title = "FanMacTest"
+                button.target = self
+                button.action = #selector(clicked(_:))
+                button.sendAction(on: [.leftMouseDown, .rightMouseUp])
+            }
+
+            @objc func clicked(_ sender: NSButton) {
+                let event = NSApp.currentEvent
+                if event?.type == .rightMouseUp {
+                    menuOpened += 1
+                    let menu = NSMenu()
+                    menu.addItem(withTitle: "Item", action: nil, keyEquivalent: "")
+                    item.menu = menu
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+                        guard let self, let window = self.item.button?.window else { return }
+                        let now = ProcessInfo.processInfo.systemUptime
+                        if let down = NSEvent.mouseEvent(
+                            with: .leftMouseDown, location: NSPoint(x: 10, y: 10), modifierFlags: [],
+                            timestamp: now, windowNumber: window.windowNumber, context: nil,
+                            eventNumber: 202, clickCount: 1, pressure: 1
+                        ), let up = NSEvent.mouseEvent(
+                            with: .leftMouseUp, location: NSPoint(x: 10, y: 10), modifierFlags: [],
+                            timestamp: now + 0.01, windowNumber: window.windowNumber, context: nil,
+                            eventNumber: 202, clickCount: 1, pressure: 0
+                        ) {
+                            NSApp.postEvent(down, atStart: false)
+                            NSApp.postEvent(up, atStart: false)
+                        }
+                    }
+                    item.button?.performClick(nil)
+                    item.menu = nil
+                } else {
+                    leftClicks += 1
+                }
+            }
+        }
+
+        let harness = Harness()
+        defer { NSStatusBar.system.removeStatusItem(harness.item) }
+
+        func pump(_ duration: TimeInterval) {
+            let end = Date(timeIntervalSinceNow: duration)
+            while Date() < end {
+                if let event = NSApp.nextEvent(matching: .any, until: end, inMode: .default, dequeue: true) {
+                    NSApp.sendEvent(event)
+                }
+            }
+        }
+
+        func sendPair(_ downType: NSEvent.EventType, _ upType: NSEvent.EventType, eventNumber: Int, window: NSWindow) {
+            let now = ProcessInfo.processInfo.systemUptime
+            if let down = NSEvent.mouseEvent(
+                with: downType, location: NSPoint(x: 10, y: 10), modifierFlags: [],
+                timestamp: now, windowNumber: window.windowNumber, context: nil,
+                eventNumber: eventNumber, clickCount: 1, pressure: 1
+            ), let up = NSEvent.mouseEvent(
+                with: upType, location: NSPoint(x: 10, y: 10), modifierFlags: [],
+                timestamp: now + 0.01, windowNumber: window.windowNumber, context: nil,
+                eventNumber: eventNumber, clickCount: 1, pressure: 0
+            ) {
+                NSApp.postEvent(down, atStart: false)
+                NSApp.postEvent(up, atStart: false)
+            }
+        }
+
+        pump(0.05)
+        let window = try XCTUnwrap(harness.item.button?.window)
+
+        // 1. Right click opens the menu; the scheduled left click #1 closes it.
+        sendPair(.rightMouseDown, .rightMouseUp, eventNumber: 201, window: window)
+        pump(0.25)
+        XCTAssertEqual(harness.menuOpened, 1)
+
+        // 2. Next left click (#2) must reach the button action immediately.
+        sendPair(.leftMouseDown, .leftMouseUp, eventNumber: 203, window: window)
+        pump(0.1)
+        XCTAssertEqual(harness.leftClicks, 1, "first left click after closing right-click menu must not be eaten")
+
+        // 3. Another left click (#3) toggles cleanly too.
+        sendPair(.leftMouseDown, .leftMouseUp, eventNumber: 204, window: window)
+        pump(0.1)
+        XCTAssertEqual(harness.leftClicks, 2)
+    }
 }

@@ -96,10 +96,11 @@ class StatusBarManager: ObservableObject {
         button.toolTip = "FanMac"
         button.setAccessibilityLabel("FanMac")
 
-        // A click toggles the popover immediately on press (matching native
-        // menu bar items and eliminating mouse-down/mouse-up dismiss races);
-        // a right or Control-click opens the menu.
-        button.sendAction(on: [.leftMouseDown, .rightMouseDown])
+        // Left-click toggles the popover on press (avoiding mouse-down/mouse-up
+        // dismiss races); right-click fires on mouse-up so NSMenu's modal loop
+        // never runs nested inside NSStatusBarButton's mouseDown tracking loop
+        // (which would otherwise consume rightMouseUp and eat the next click).
+        button.sendAction(on: [.leftMouseDown, .rightMouseUp])
         button.action = #selector(statusBarButtonClicked(_:))
         button.target = self
         lastRenderedText = nil
@@ -251,7 +252,15 @@ class StatusBarManager: ObservableObject {
             || event?.type == .rightMouseUp
             || event?.modifierFlags.contains(.control) == true
         if isSecondary {
-            showMenu(eventNumber: eventNumber)
+            if event?.type == .leftMouseDown || event?.type == .rightMouseDown {
+                // Defer past NSStatusBarButton's mouseDown tracking loop so
+                // NSMenu's modal loop cannot swallow the button's mouseUp.
+                DispatchQueue.main.async { [weak self] in
+                    self?.showMenu(eventNumber: eventNumber)
+                }
+            } else {
+                showMenu(eventNumber: eventNumber)
+            }
         } else {
             togglePopover(eventNumber: eventNumber)
         }

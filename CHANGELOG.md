@@ -2,6 +2,11 @@
 
 All notable changes to FanMac will be documented in this file.
 
+## [1.0.7] - 2026-12-14
+
+### Fixes
+- **Left-click immediately after closing the right-click menu**: right-click now opens the context menu on `rightMouseUp` (and Control+`leftMouseDown` defers past the button's mouse-down tracking loop) so `NSMenu`'s modal loop never swallows `NSStatusBarButton`'s `mouseUp` and eats the following left-click (`right click -> left click -> left click` now opens the popover on the first left-click after dismissal).
+
 ## [1.0.6] - 2026-12-14
 
 ### Fixes
