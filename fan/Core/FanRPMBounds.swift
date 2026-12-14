@@ -11,8 +11,8 @@
 import Foundation
 
 /// Hardware fan RPM bounds used when SMC keys are missing or before telemetry arrives.
-enum FanRPMBounds {
-    /// Typical Intel MacBook Pro ceiling; used only as an absolute write clamp.
+nonisolated enum FanRPMBounds {
+    /// Absolute write ceiling clamp.
     static let absoluteWriteMaxRPM = 8000
 
     static let absoluteWriteMinRPM = 500
@@ -20,12 +20,12 @@ enum FanRPMBounds {
     /// When `F%dMn` cannot be read, assume a quiet floor consistent with prior app behavior.
     static let fallbackMinWhenSMCUnreadable = 1000
 
-    /// When `F%dMx` cannot be read, avoid assuming Intel-class 6500 RPM (incorrect on Apple Silicon).
+    /// When `F%dMx` cannot be read, use a conservative Apple Silicon ceiling.
     static let fallbackMaxWhenSMCUnreadable = 5200
 
     /// Mean fan utilization in `0...100` across fans using each fan's SMC min/max span.
     /// Shared by the menu bar and popover so both always report the same load percentage.
-    nonisolated static func averageLoadPercent(
+    static func averageLoadPercent(
         speeds: [Int],
         minSpeeds: [Int],
         maxSpeeds: [Int],

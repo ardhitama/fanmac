@@ -57,24 +57,6 @@ void _ultostr(char *str, UInt32 val)
             (unsigned int) val);
 }
 
-float _strtof(unsigned char *str, int size, int e)
-{
-    if (size <= 0)
-        return 0.0f;
-    float total = 0;
-    
-    for (int i = 0; i < size; i++)
-    {
-        if (i == (size - 1))
-            total += (str[i] & 0xff) >> e;
-        else
-            total += str[i] << (size - 1 - i) * (8 - e);
-    }
-    
-    total += (str[size - 1] & 0x03) * 0.25f;
-    return total;
-}
-
 float getFloatFromVal(SMCVal_t val)
 {
     float fval = -1.0f;
@@ -83,9 +65,6 @@ float getFloatFromVal(SMCVal_t val)
     {
         if (strcmp(val.dataType, DATATYPE_FLT) == 0 && val.dataSize == 4) {
              memcpy(&fval, val.bytes, sizeof(float));
-        }
-        else if (strcmp(val.dataType, DATATYPE_FPE2) == 0 && val.dataSize == 2) {
-             fval = _strtof(val.bytes, val.dataSize, 2);
         }
         else if (strcmp(val.dataType, DATATYPE_UINT16) == 0 && val.dataSize == 2) {
              fval = (float)_strtoul((char *)val.bytes, val.dataSize, 10);
@@ -287,7 +266,7 @@ float getFanSpeed(int fanNum, io_connect_t conn)    { return readFanFloatKey("F%
 float getFanMinSpeed(int fanNum, io_connect_t conn) { return readFanFloatKey("F%dMn", fanNum, conn); }
 float getFanMaxSpeed(int fanNum, io_connect_t conn) { return readFanFloatKey("F%dMx", fanNum, conn); }
 
-// Mode-key casing varies by silicon: F%dMd (Intel/M1-M4), F%dmd (M5).
+// Mode-key casing varies by silicon: F%dMd (M1-M4), F%dmd (M5).
 // Probe once, cache the template.
 static const char *fanModeTemplate(io_connect_t conn)
 {
@@ -490,19 +469,11 @@ kern_return_t setFanSpeed(int fanNum, int speed, io_connect_t conn)
         return result;
     }
     
-    // Encode based on data type
+    // Encode float target speed (Apple Silicon)
     if (strcmp(val.dataType, DATATYPE_FLT) == 0 && val.dataSize == 4)
     {
-        // float type (Apple Silicon)
         float fspeed = (float)speed;
         memcpy(val.bytes, &fspeed, sizeof(float));
-    }
-    else if (strcmp(val.dataType, DATATYPE_FPE2) == 0 && val.dataSize == 2)
-    {
-        // fpe2 encoding (Intel): value << 2, big endian
-        UInt16 encoded = (UInt16)(speed << 2);
-        val.bytes[0] = (encoded >> 8) & 0xFF;
-        val.bytes[1] = encoded & 0xFF;
     }
     else
     {

@@ -35,7 +35,6 @@
 #define SMC_CMD_READ_KEYINFO  9
 
 #define DATATYPE_FLT          "flt "
-#define DATATYPE_FPE2         "fpe2"
 #define DATATYPE_SP78         "sp78"
 #define DATATYPE_UINT8        "ui8 "
 #define DATATYPE_UINT16       "ui16"
@@ -89,7 +88,6 @@ typedef struct {
 // Function declarations
 UInt32 _strtoul(char *str, int size, int base);
 void _ultostr(char *str, UInt32 val);
-float _strtof(unsigned char *str, int size, int e);
 
 kern_return_t SMCOpen(io_connect_t *conn);
 kern_return_t SMCClose(io_connect_t conn);

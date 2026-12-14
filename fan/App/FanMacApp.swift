@@ -28,7 +28,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Self.shared = self
         installTerminationSignalHandler()
         if handOffToRunningCopy() { return }
-        carryOverLegacyIdentity()
         NSApp.setActivationPolicy(.accessory)
         FanMacTheme.applyToApplication()
         installSettingsKeyboardShortcut()
@@ -54,21 +53,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async { NSApp.terminate(nil) }
         }
         return true
-    }
-
-    /// Replacing the previous app (bundle identifier tests.fan): bring the settings over
-    /// before anything reads them, and open at login. macOS doesn't say
-    /// whether the old FanMac opened at login, so it does now; macOS
-    /// announces the new login item, and Settings turns it off.
-    private func carryOverLegacyIdentity() {
-        guard let domain = Bundle.main.bundleIdentifier,
-              domain != LegacyIdentity.bundleIdentifier,
-              LegacyIdentity.carryOverSettings(into: domain) else { return }
-        print("FanMac: carried the settings over from \(LegacyIdentity.bundleIdentifier)")
-        let loginItem = LaunchAtLoginManager.shared
-        if !loginItem.isRegistered {
-            loginItem.setRegistered(true)
-        }
     }
 
     private func installSettingsKeyboardShortcut() {

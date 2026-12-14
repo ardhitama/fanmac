@@ -1,6 +1,6 @@
 # FanMac: free fan control app for Mac
 
-**Control your Mac's fan speed from the menu bar.** FanMac is a free, open-source fan control app for macOS. Set the fans of a MacBook Pro, iMac, Mac mini or Mac Studio to a fixed speed, or let them follow CPU and GPU temperature on a curve you shape. It shows live temperatures, fan RPM and, on laptops, power draw in the menu bar, and comes with a `fanmac` command for the terminal. It's a native SwiftUI app, built as one universal app for Apple Silicon (M1 and later) and Intel Macs.
+**Control your Mac's fan speed from the menu bar.** FanMac is a free, open-source fan control app for macOS. Set the fans of a MacBook Pro, iMac, Mac mini or Mac Studio to a fixed speed, or let them follow CPU and GPU temperature on a curve you shape. It shows live temperatures, fan RPM and, on laptops, power draw in the menu bar, and comes with a `fanmac` command for the terminal. It's a native SwiftUI app for Apple Silicon Macs (M1 and later).
 
 [![Latest release](https://img.shields.io/github/v/release/ardhitama/homebrew-tap?filter=FanMac*&display_name=release&label=release)](https://github.com/ardhitama/homebrew-tap/releases/latest)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
@@ -100,7 +100,7 @@ MacBook Air has no fans, so there is nothing to control. FanMac still shows its 
 
 ### Which Macs does FanMac support?
 
-Macs with fans on macOS 26.1 or later: MacBook Pro, iMac, Mac mini, Mac Studio and Mac Pro, with Apple Silicon or Intel. Development and testing happen on a 14-inch MacBook Pro with M4 Pro. If something doesn't read right on your Mac, please [open an issue](https://github.com/ardhitama/fanmac/issues) with the output of `fanmac status --json`.
+Apple Silicon Macs with fans on macOS 26.1 or later: MacBook Pro, iMac, Mac mini, Mac Studio and Mac Pro. Development and testing happen on a 14-inch MacBook Pro with M4 Pro. If something doesn't read right on your Mac, please [open an issue](https://github.com/ardhitama/fanmac/issues) with the output of `fanmac status --json`.
 
 ### Why does FanMac need an administrator password?
 
@@ -157,7 +157,7 @@ On a Mac without fans, such as a MacBook Air, FanMac shows temperatures and powe
 ## Requirements
 
 - **macOS 26.1 or later**. Homebrew can't tell macOS 26.0 from 26.1, so on 26.0 it installs FanMac, but macOS won't open it until you update.
-- **A Mac with Apple Silicon or Intel** (one universal build). Fan control needs a Mac with fans.
+- **A Mac with Apple Silicon** (M1 or later). Fan control needs a Mac with fans.
 
 ## Known Limitations
 
@@ -200,7 +200,7 @@ On a Mac without fans, such as a MacBook Air, FanMac shows temperatures and powe
 
 #### SMC Keys Used
 
-**Temperatures:** the CPU and GPU keys FanMac reads are listed in `fan/Core/SystemMonitor.swift` (`cpuTempKeysAS` and `gpuTempKeysAS` for Apple Silicon, with Intel fallbacks). FanMac shows the hottest plausible reading of each set.
+**Temperatures:** the CPU and GPU keys FanMac reads are listed in `fan/Core/SystemMonitor.swift` (`cpuTempKeyCodes` and `gpuTempKeyCodes`). FanMac shows the hottest plausible reading of each set.
 
 **Fans:**
 - `FNum` - Number of fans

@@ -124,22 +124,18 @@ class SystemMonitor: ObservableObject {
     private let smcQueue = DispatchQueue(label: "com.fanmac.smc-read", qos: .userInitiated)
     
     // Precomputed FourCharCodes avoid String formatting and UTF-8 hashing on every poll.
-    // Intel CPU/GPU proximity keys (legacy Macs).
-    private static let cpuTempKeyCodesIntel = ["TC0P", "TCXC", "TC0E", "TC0F", "TC0D", "TC1C", "TC2C", "TC3C", "TC4C"].map(fourCharCodeFrom)
-    private static let gpuTempKeyCodesIntel = ["TGDD", "TG0P", "TG0D", "TG0E", "TG0F"].map(fourCharCodeFrom)
-
     // Apple Silicon die sensors: P/E-core clusters (Tp**/Te**) for CPU, Tg** for
-    // GPU. The exact suffixes vary by chip (M1-M4), so we probe a generous set;
+    // GPU. The exact suffixes vary by chip (M1-M5), so we probe a generous set;
     // missing keys are cached as absent on 0x84 (kSMCKeyNotFound). Per-core sensors
     // report ~1-2°C when their core is gated/idle, so callers take the hottest
     // plausible reading, never the first that parses.
-    private static let cpuTempKeyCodesAS = [
+    private static let cpuTempKeyCodes = [
         "Te05", "Te0L", "Te0P", "Te0S",
         "Tp01", "Tp05", "Tp09", "Tp0D", "Tp0H", "Tp0L", "Tp0P", "Tp0T", "Tp0X",
         "Tp0b", "Tp0f", "Tp0j", "Tp0n", "Tp0r", "Tp0v", "Tp0z",
         "Tp19", "Tp1d", "Tp1f", "Tp1h", "Tp1n", "Tp1p", "Tp1t", "Tp1v",
     ].map(fourCharCodeFrom)
-    private static let gpuTempKeyCodesAS = ["Tg05", "Tg0D", "Tg0L", "Tg0T", "Tg0V", "Tg0f", "Tg0j", "Tg1f", "Tg1j"].map(fourCharCodeFrom)
+    private static let gpuTempKeyCodes = ["Tg05", "Tg0D", "Tg0L", "Tg0T", "Tg0V", "Tg0f", "Tg0j", "Tg1f", "Tg1j"].map(fourCharCodeFrom)
 
     private struct FanKeyCodes {
         let actual: UInt32
@@ -373,14 +369,10 @@ class SystemMonitor: ObservableObject {
         smcQueue.async { [weak self] in
             guard let self = self else { return }
             
-            // Read temperatures — hottest plausible die sensor, Apple Silicon
-            // first then Intel proximity as fallback. Hottest (not first) so a
-            // gated ~2°C core never wins over the real cluster temperature.
-            var cpuTemp = self.hottestTemperature(Self.cpuTempKeyCodesAS)
-            if cpuTemp == nil { cpuTemp = self.hottestTemperature(Self.cpuTempKeyCodesIntel) }
-
-            var gpuTemp = self.hottestTemperature(Self.gpuTempKeyCodesAS)
-            if gpuTemp == nil { gpuTemp = self.hottestTemperature(Self.gpuTempKeyCodesIntel) }
+            // Read temperatures — hottest plausible Apple Silicon die sensor so
+            // a gated ~2°C core never wins over the real cluster temperature.
+            let cpuTemp = self.hottestTemperature(Self.cpuTempKeyCodes)
+            var gpuTemp = self.hottestTemperature(Self.gpuTempKeyCodes)
 
             // Smooth over brief GPU power-gating so the readout doesn't flicker.
             if let g = gpuTemp {
@@ -445,7 +437,6 @@ class SystemMonitor: ObservableObject {
     // Type codes
     private let DATA_TYPE_FLT = fourCharCodeFrom("flt ")
     private let DATA_TYPE_SP78 = fourCharCodeFrom("sp78")
-    private let DATA_TYPE_FPE2 = fourCharCodeFrom("fpe2")
     private let DATA_TYPE_UINT8 = fourCharCodeFrom("ui8 ")
     private let DATA_TYPE_UINT16 = fourCharCodeFrom("ui16")
     private let DATA_TYPE_UINT32 = fourCharCodeFrom("ui32")
@@ -466,12 +457,6 @@ class SystemMonitor: ObservableObject {
             if dataSize == 2 {
                 let val = (UInt16(bytes.0) << 8) | UInt16(bytes.1)
                 return Double(Int16(bitPattern: val)) / 256.0
-            }
-            
-        case DATA_TYPE_FPE2:
-            if dataSize == 2 {
-                let val = (Int(bytes.0) << 6) + (Int(bytes.1) >> 2)
-                return Double(val)
             }
             
         case DATA_TYPE_UINT8:

@@ -462,41 +462,7 @@ final class PropertyTests: XCTestCase {
         XCTAssertNotNil(PermissionsManager.helperRequirement(teamIdentifier: "9BNSXJN65R"))
     }
 
-    // MARK: - 10. LegacyIdentity one-shot merge (historical bug #23)
-
-    func testLegacyIdentityMergeProperties() {
-        var rng = SeededRNG(seed: 1010)
-        let keys = ["k1", "k2", "k3", "k4", "k5"]
-        for _ in 0..<30 {
-            let id = UUID().uuidString
-            let oldDomain = "PropertyTests.old.\(id)"
-            let newDomain = "PropertyTests.new.\(id)"
-            let defaults = UserDefaults(suiteName: newDomain)!
-            defer {
-                defaults.removePersistentDomain(forName: oldDomain)
-                defaults.removePersistentDomain(forName: newDomain)
-            }
-            var oldDict: [String: Int] = [:]
-            var newDict: [String: Int] = [:]
-            for k in keys {
-                if rng.bool() { oldDict[k] = rng.int(in: 1...100) }
-                if rng.bool() { newDict[k] = rng.int(in: 101...200) }
-            }
-            if !oldDict.isEmpty { defaults.setPersistentDomain(oldDict, forName: oldDomain) }
-            if !newDict.isEmpty { defaults.setPersistentDomain(newDict, forName: newDomain) }
-
-            let migrated = LegacyIdentity.carryOverSettings(defaults, into: newDomain, from: oldDomain)
-            XCTAssertEqual(migrated, !oldDict.isEmpty)
-            for k in keys {
-                let expected = newDict[k] ?? oldDict[k]
-                XCTAssertEqual(defaults.object(forKey: k) as? Int, expected)
-            }
-            // Second call is always a no-op
-            XCTAssertFalse(LegacyIdentity.carryOverSettings(defaults, into: newDomain, from: oldDomain))
-        }
-    }
-
-    // MARK: - 11. FanMacControl socket framing & fanless UI invariants (historical bugs #18, #24)
+    // MARK: - 10. FanMacControl socket framing & fanless UI invariants (historical bugs #18, #24)
 
     func testControlFramingRoundTripsAndRejectsOversized() throws {
         var rng = SeededRNG(seed: 1111)
