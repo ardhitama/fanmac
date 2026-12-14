@@ -74,6 +74,13 @@ private let KERNEL_INDEX_SMC: UInt32 = 2
 // SMC commands
 private let SMC_CMD_READ_BYTES: UInt8 = 5
 private let SMC_CMD_READ_KEYINFO: UInt8 = 9
+/// SMC firmware status byte when a key does not exist on this Mac.
+private let SMC_RESULT_KEY_NOT_FOUND: UInt8 = 0x84
+
+private enum CachedKeyInfo {
+    case found(SMCKeyData_keyInfo_t)
+    case absent
+}
 
 // MARK: - System Monitor Class
 
@@ -109,29 +116,51 @@ class SystemMonitor: ObservableObject {
         guard saved > 0 else { return Self.defaultMonitoringInterval }
         return min(Self.monitoringIntervalRange.upperBound, max(Self.monitoringIntervalRange.lowerBound, saved))
     }
-    private var keyInfoCache: [UInt32: SMCKeyData_keyInfo_t] = [:]
+    private var keyInfoCache: [UInt32: CachedKeyInfo] = [:]
     /// Serializes all SMC reads and the state they mutate (`keyInfoCache`,
     /// `lastGPUTemp`). Running detectFans() on the caller's thread while
     /// updateReadings() filled the cache on a global queue raced on the
     /// Dictionary and crashed the app at launch.
     private let smcQueue = DispatchQueue(label: "com.fanmac.smc-read", qos: .userInitiated)
     
+    // Precomputed FourCharCodes avoid String formatting and UTF-8 hashing on every poll.
     // Intel CPU/GPU proximity keys (legacy Macs).
-    private let cpuTempKeysIntel = ["TC0P", "TCXC", "TC0E", "TC0F", "TC0D", "TC1C", "TC2C", "TC3C", "TC4C"]
-    private let gpuTempKeysIntel = ["TGDD", "TG0P", "TG0D", "TG0E", "TG0F"]
+    private static let cpuTempKeyCodesIntel = ["TC0P", "TCXC", "TC0E", "TC0F", "TC0D", "TC1C", "TC2C", "TC3C", "TC4C"].map(fourCharCodeFrom)
+    private static let gpuTempKeyCodesIntel = ["TGDD", "TG0P", "TG0D", "TG0E", "TG0F"].map(fourCharCodeFrom)
 
     // Apple Silicon die sensors: P/E-core clusters (Tp**/Te**) for CPU, Tg** for
     // GPU. The exact suffixes vary by chip (M1-M4), so we probe a generous set;
-    // missing keys are simply skipped. Per-core sensors report ~1-2°C when their
-    // core is gated/idle, so callers take the hottest plausible reading, never
-    // the first that parses (which a gated 2°C core would win).
-    private let cpuTempKeysAS = [
+    // missing keys are cached as absent on 0x84 (kSMCKeyNotFound). Per-core sensors
+    // report ~1-2°C when their core is gated/idle, so callers take the hottest
+    // plausible reading, never the first that parses.
+    private static let cpuTempKeyCodesAS = [
         "Te05", "Te0L", "Te0P", "Te0S",
         "Tp01", "Tp05", "Tp09", "Tp0D", "Tp0H", "Tp0L", "Tp0P", "Tp0T", "Tp0X",
         "Tp0b", "Tp0f", "Tp0j", "Tp0n", "Tp0r", "Tp0v", "Tp0z",
         "Tp19", "Tp1d", "Tp1f", "Tp1h", "Tp1n", "Tp1p", "Tp1t", "Tp1v",
-    ]
-    private let gpuTempKeysAS = ["Tg05", "Tg0D", "Tg0L", "Tg0T", "Tg0V", "Tg0f", "Tg0j", "Tg1f", "Tg1j"]
+    ].map(fourCharCodeFrom)
+    private static let gpuTempKeyCodesAS = ["Tg05", "Tg0D", "Tg0L", "Tg0T", "Tg0V", "Tg0f", "Tg0j", "Tg1f", "Tg1j"].map(fourCharCodeFrom)
+
+    private struct FanKeyCodes {
+        let actual: UInt32
+        let min: UInt32
+        let max: UInt32
+        let target: UInt32
+        let modeUpper: UInt32
+        let modeLower: UInt32
+    }
+    private static let fanKeyCodes: [FanKeyCodes] = (0..<8).map { i in
+        FanKeyCodes(
+            actual: fourCharCodeFrom("F\(i)Ac"),
+            min: fourCharCodeFrom("F\(i)Mn"),
+            max: fourCharCodeFrom("F\(i)Mx"),
+            target: fourCharCodeFrom("F\(i)Tg"),
+            modeUpper: fourCharCodeFrom("F\(i)Md"),
+            modeLower: fourCharCodeFrom("F\(i)md")
+        )
+    }
+    private static let fNumKeyCode = fourCharCodeFrom("FNum")
+    private static let hashKeyCode = fourCharCodeFrom("#KEY")
 
     // GPU die sensors power-gate when the GPU goes idle: every Tg** key stops
     // reading at once, so a naive aggregate snaps to nil and the UI flickers
@@ -140,10 +169,10 @@ class SystemMonitor: ObservableObject {
     private var lastGPUTemp: Double?
     private var lastGPUTempAt = Date.distantPast
     private let gpuTempHoldWindow: TimeInterval = 8.0
-    /// The fan mode key: F%dMd, or F%dmd on M5. Read on `smcQueue`.
-    private var fanModeKeyFormat: String?
-    /// The last value each fan key read, by key. Read on `smcQueue`.
-    private var lastGoodFanValues: [String: Int] = [:]
+    /// Whether this Mac uses lowercase `F%dmd` (M5) instead of `F%dMd`. Read on `smcQueue`.
+    private var usesLowercaseFanModeKey: Bool?
+    /// The last value each fan key read, by FourCharCode. Read on `smcQueue`.
+    private var lastGoodFanValues: [UInt32: Int] = [:]
 
     init() {
         // Try to connect on init
@@ -263,9 +292,8 @@ class SystemMonitor: ObservableObject {
         smcQueue.async { [weak self] in
             guard let self = self else { return }
             var count = 0
-            for i in 0..<8 {
-                let key = String(format: "F%dAc", i)
-                if let _ = self.readSMCValue(key: key) {
+            for i in 0..<Self.fanKeyCodes.count {
+                if self.readSMCValue(keyCode: Self.fanKeyCodes[i].actual) != nil {
                     count += 1
                 } else {
                     break
@@ -273,8 +301,8 @@ class SystemMonitor: ObservableObject {
             }
             // The SMC's own count tells a Mac without fans from a failed read,
             // and catches a speed that failed to read and ended the count early.
-            let reportedFans = self.readSMCValue(key: "FNum")
-            let smcAnswers = count > 0 || self.readSMCValue(key: "#KEY") != nil
+            let reportedFans = self.readSMCValue(keyCode: Self.fNumKeyCode)
+            let smcAnswers = count > 0 || self.readSMCValue(keyCode: Self.hashKeyCode) != nil
 
             DispatchQueue.main.async {
                 self.applyFanDetection(
@@ -325,6 +353,7 @@ class SystemMonitor: ObservableObject {
     /// Fans are counted by their speed keys. None counted means a Mac without
     /// fans only when the SMC answers and doesn't report fans either.
     static func fanDetection(countedFans: Int, reportedFans: Double?, smcAnswers: Bool) -> FanDetection {
+        guard countedFans >= 0 else { return .unknown }
         if countedFans > 0 {
             // A fan past the first one whose speed didn't read stopped the
             // count; the helper takes fan numbers up to FNum, so trust it.
@@ -340,17 +369,18 @@ class SystemMonitor: ObservableObject {
     // MARK: - Reading Updates
     
     private func updateReadings() {
+        let fanCount = min(self.numberOfFans, Self.fanKeyCodes.count)
         smcQueue.async { [weak self] in
             guard let self = self else { return }
             
             // Read temperatures — hottest plausible die sensor, Apple Silicon
             // first then Intel proximity as fallback. Hottest (not first) so a
             // gated ~2°C core never wins over the real cluster temperature.
-            var cpuTemp = self.hottestTemperature(self.cpuTempKeysAS)
-            if cpuTemp == nil { cpuTemp = self.hottestTemperature(self.cpuTempKeysIntel) }
+            var cpuTemp = self.hottestTemperature(Self.cpuTempKeyCodesAS)
+            if cpuTemp == nil { cpuTemp = self.hottestTemperature(Self.cpuTempKeyCodesIntel) }
 
-            var gpuTemp = self.hottestTemperature(self.gpuTempKeysAS)
-            if gpuTemp == nil { gpuTemp = self.hottestTemperature(self.gpuTempKeysIntel) }
+            var gpuTemp = self.hottestTemperature(Self.gpuTempKeyCodesAS)
+            if gpuTemp == nil { gpuTemp = self.hottestTemperature(Self.gpuTempKeyCodesIntel) }
 
             // Smooth over brief GPU power-gating so the readout doesn't flicker.
             if let g = gpuTemp {
@@ -366,28 +396,24 @@ class SystemMonitor: ObservableObject {
             var maxSpeeds: [Int] = []
             var modes: [Int?] = []
             var targets: [Int?] = []
+            speeds.reserveCapacity(fanCount)
+            minSpeeds.reserveCapacity(fanCount)
+            maxSpeeds.reserveCapacity(fanCount)
+            modes.reserveCapacity(fanCount)
+            targets.reserveCapacity(fanCount)
             
-            for i in 0..<self.numberOfFans {
-                modes.append(self.readFanMode(i))
-                targets.append(self.readSMCFanSpeed(key: String(format: "F%dTg", i)))
-                // F%dAc = Actual speed, F%dMn = Minimum, F%dMx = Maximum
-                let actualKey = String(format: "F%dAc", i)
-                let minKey = String(format: "F%dMn", i)
-                let maxKey = String(format: "F%dMx", i)
-                
+            for i in 0..<fanCount {
+                let keys = Self.fanKeyCodes[i]
+                modes.append(self.readFanMode(keys))
+                targets.append(self.readSMCInteger(keyCode: keys.target))
                 // A placeholder keeps each fan's speed in its own place.
-                speeds.append(self.readFanValueHoldingLast(key: actualKey) ?? 0)
-                if let min = self.readFanValueHoldingLast(key: minKey) {
-                    minSpeeds.append(min)
-                } else {
-                    minSpeeds.append(FanRPMBounds.fallbackMinWhenSMCUnreadable)
-                }
-                if let max = self.readFanValueHoldingLast(key: maxKey) {
-                    maxSpeeds.append(max)
-                } else {
-                    // Placeholder: resolved below using peer fans or `FanRPMBounds`.
-                    maxSpeeds.append(-1)
-                }
+                speeds.append(self.readFanValueHoldingLast(keyCode: keys.actual) ?? 0)
+                // Fan hardware limits (F%dMn, F%dMx) are constant once read;
+                // caching them avoids 2*N redundant SMC kernel traps per poll
+                // and eliminates intermittent Apple Silicon limit-read glitches.
+                minSpeeds.append(self.readFanLimitCached(keyCode: keys.min) ?? FanRPMBounds.fallbackMinWhenSMCUnreadable)
+                // Placeholder (-1): resolved below using peer fans or `FanRPMBounds`.
+                maxSpeeds.append(self.readFanLimitCached(keyCode: keys.max) ?? -1)
             }
 
             /// If some `F%dMx` reads failed, reuse the highest successfully read maximum before falling back.
@@ -426,72 +452,56 @@ class SystemMonitor: ObservableObject {
     private let DATA_TYPE_SINT16 = fourCharCodeFrom("si16")
     
     private func parseSMCBytes(_ bytes: SMCBytes, dataType: UInt32, dataSize: UInt32) -> Double? {
-        // Helper to get bytes as array
-        let byteArray = [
-            bytes.0, bytes.1, bytes.2, bytes.3, bytes.4, bytes.5, bytes.6, bytes.7,
-            bytes.8, bytes.9, bytes.10, bytes.11, bytes.12, bytes.13, bytes.14, bytes.15,
-            bytes.16, bytes.17, bytes.18, bytes.19, bytes.20, bytes.21, bytes.22, bytes.23,
-            bytes.24, bytes.25, bytes.26, bytes.27, bytes.28, bytes.29, bytes.30, bytes.31
-        ]
-        
         switch dataType {
         case DATA_TYPE_FLT:
             if dataSize == 4 {
-                let val = byteArray.withUnsafeBufferPointer {
-                    $0.baseAddress!.withMemoryRebound(to: Float32.self, capacity: 1) { $0.pointee }
-                }
-                return Double(val)
+                let bits = UInt32(bytes.0)
+                    | (UInt32(bytes.1) << 8)
+                    | (UInt32(bytes.2) << 16)
+                    | (UInt32(bytes.3) << 24)
+                return Double(Float32(bitPattern: bits))
             }
             
         case DATA_TYPE_SP78:
             if dataSize == 2 {
-                // Fixed Point 7.8 (Signed)
-                // First bit is sign, next 7 are integer part, last 8 are fractional
-                let b0 = Int(byteArray[0])
-                let b1 = Int(byteArray[1])
-                let val = (b0 << 8) | b1
-                return Double(Int16(bitPattern: UInt16(val))) / 256.0
+                let val = (UInt16(bytes.0) << 8) | UInt16(bytes.1)
+                return Double(Int16(bitPattern: val)) / 256.0
             }
             
         case DATA_TYPE_FPE2:
             if dataSize == 2 {
-                // Fixed Point 14.2 (Unsigned)
-                // First 14 bits are integer part, last 2 are fractional
-                // Calculation: (Byte0 << 6) + (Byte1 >> 2)
-                let b0 = Int(byteArray[0])
-                let b1 = Int(byteArray[1])
-                let val = (b0 << 6) + (b1 >> 2)
+                let val = (Int(bytes.0) << 6) + (Int(bytes.1) >> 2)
                 return Double(val)
             }
             
         case DATA_TYPE_UINT8:
             if dataSize == 1 {
-                return Double(byteArray[0])
+                return Double(bytes.0)
             }
             
         case DATA_TYPE_UINT16:
             if dataSize == 2 {
-                let val = (Int(byteArray[0]) << 8) + Int(byteArray[1])
-                return Double(val)
+                return Double((Int(bytes.0) << 8) | Int(bytes.1))
             }
             
         case DATA_TYPE_UINT32:
             if dataSize == 4 {
-                let val = (UInt32(byteArray[0]) << 24) | (UInt32(byteArray[1]) << 16) | (UInt32(byteArray[2]) << 8) | UInt32(byteArray[3])
+                let val = (UInt32(bytes.0) << 24)
+                    | (UInt32(bytes.1) << 16)
+                    | (UInt32(bytes.2) << 8)
+                    | UInt32(bytes.3)
                 return Double(val)
             }
         
         case DATA_TYPE_SINT16:
             if dataSize == 2 {
-                let val = (UInt16(byteArray[0]) << 8) | UInt16(byteArray[1])
+                let val = (UInt16(bytes.0) << 8) | UInt16(bytes.1)
                 return Double(Int16(bitPattern: val))
             }
             
         default:
-            // Check for potential fallback or unknown type
             if dataSize == 2 {
-                let val = (Int(byteArray[0]) << 8) + Int(byteArray[1])
-                return Double(val)
+                return Double((Int(bytes.0) << 8) | Int(bytes.1))
             }
         }
         
@@ -502,14 +512,19 @@ class SystemMonitor: ObservableObject {
     
     // Generic read that handles types automatically
     func readSMCValue(key: String) -> Double? {
+        readSMCValue(keyCode: fourCharCodeFrom(key))
+    }
+
+    private func readSMCValue(keyCode: UInt32) -> Double? {
         guard smcConnection != 0 else { return nil }
         
-        let keyCode = fourCharCodeFrom(key)
-        
-        // 1. Get Key Info
-        var keyInfo: SMCKeyData_keyInfo_t
+        // 1. Get Key Info (cache both found keys and hardware-absent 0x84 keys)
+        let keyInfo: SMCKeyData_keyInfo_t
         if let cached = keyInfoCache[keyCode] {
-            keyInfo = cached
+            switch cached {
+            case .found(let info): keyInfo = info
+            case .absent: return nil
+            }
         } else {
             var input = SMCParamStruct()
             input.key = keyCode
@@ -529,16 +544,18 @@ class SystemMonitor: ObservableObject {
             )
             
             if result != kIOReturnSuccess || output.result != 0 {
+                if result == kIOReturnSuccess && output.result == SMC_RESULT_KEY_NOT_FOUND {
+                    keyInfoCache[keyCode] = .absent
+                }
                 return nil
             }
             
-            keyInfo = output.keyInfo
-            // Validate keyInfo.dataSize
-            if keyInfo.dataSize == 0 || keyInfo.dataSize > 32 {
-                print("SMC: Invalid keyInfo.dataSize (\(keyInfo.dataSize)) for key \(key)")
+            let info = output.keyInfo
+            if info.dataSize == 0 || info.dataSize > 32 {
                 return nil
             }
-            keyInfoCache[keyCode] = keyInfo
+            keyInfoCache[keyCode] = .found(info)
+            keyInfo = info
         }
         
         // 2. Read Data
@@ -564,68 +581,62 @@ class SystemMonitor: ObservableObject {
             return nil
         }
         
-        // Validate data size before parsing
-        if keyInfo.dataSize == 0 || keyInfo.dataSize > 32 {
-            print("SMC: Invalid read size \(keyInfo.dataSize) for key \(key)")
-            return nil
-        }
-        
         // 3. Parse Data
         return parseSMCBytes(output.bytes, dataType: keyInfo.dataType, dataSize: keyInfo.dataSize)
-    }
-
-    private func readSMCTemperature(key: String) -> Double? {
-        return readSMCValue(key: key)
     }
 
     /// Hottest plausible sensor across a candidate list. Apple Silicon exposes
     /// many per-core die sensors; gated cores report ~1-2°C, so the `floor`
     /// filters that garbage and we keep the maximum — the hottest active
     /// core/cluster — rather than the first key that happens to parse.
-    private func hottestTemperature(_ keys: [String], floor: Double = 10, ceiling: Double = 130) -> Double? {
+    private func hottestTemperature(_ keyCodes: [UInt32], floor: Double = 10, ceiling: Double = 130) -> Double? {
         var hottest: Double? = nil
-        for key in keys {
-            if let t = readSMCTemperature(key: key), t > floor, t < ceiling {
+        for keyCode in keyCodes {
+            if let t = readSMCValue(keyCode: keyCode), t > floor, t < ceiling {
                 hottest = max(hottest ?? t, t)
             }
         }
         return hottest
     }
     
-    private func readFanMode(_ fan: Int) -> Int? {
-        if let format = fanModeKeyFormat {
-            return readSMCInteger(key: String(format: format, fan))
+    private func readFanMode(_ keys: FanKeyCodes) -> Int? {
+        if let lowercase = usesLowercaseFanModeKey {
+            return readSMCInteger(keyCode: lowercase ? keys.modeLower : keys.modeUpper)
         }
-        for format in ["F%dMd", "F%dmd"] {
-            if let mode = readSMCInteger(key: String(format: format, fan)) {
-                fanModeKeyFormat = format
-                return mode
-            }
+        if let mode = readSMCInteger(keyCode: keys.modeUpper) {
+            usesLowercaseFanModeKey = false
+            return mode
+        }
+        if let mode = readSMCInteger(keyCode: keys.modeLower) {
+            usesLowercaseFanModeKey = true
+            return mode
         }
         return nil
     }
 
-    private func readSMCFanSpeed(key: String) -> Int? {
-        readSMCInteger(key: key)
+    /// Reads a constant hardware fan limit (`F%dMn`, `F%dMx`) once and reuses
+    /// it on subsequent polls, falling back to SMC reads only until a positive
+    /// value is obtained.
+    private func readFanLimitCached(keyCode: UInt32) -> Int? {
+        if let cached = lastGoodFanValues[keyCode], cached > 0 {
+            return cached
+        }
+        return readFanValueHoldingLast(keyCode: keyCode)
     }
 
-    /// A fan limit (`F%dMn`, `F%dMx`) or speed (`F%dAc`), or the last good
-    /// reading of that key when this read fails. One failed read would
-    /// otherwise put a fallback limit in its place, which moves Auto's
-    /// curve and clamps saved speeds, or shift the next fan's speed into
-    /// this fan's place.
-    private func readFanValueHoldingLast(key: String) -> Int? {
-        if let value = readSMCInteger(key: key) {
-            lastGoodFanValues[key] = value
+    /// A fan speed (`F%dAc`) or limit, or the last good reading when this read fails.
+    private func readFanValueHoldingLast(keyCode: UInt32) -> Int? {
+        if let value = readSMCInteger(keyCode: keyCode) {
+            lastGoodFanValues[keyCode] = value
             return value
         }
-        return lastGoodFanValues[key]
+        return lastGoodFanValues[keyCode]
     }
 
     /// The SMC value as a whole number, or nil when it doesn't read or isn't
     /// a plausible fan value. Int() of a NaN or huge float would crash.
-    private func readSMCInteger(key: String) -> Int? {
-        guard let value = readSMCValue(key: key), value.isFinite, value >= 0, value < 100_000 else { return nil }
+    private func readSMCInteger(keyCode: UInt32) -> Int? {
+        guard let value = readSMCValue(keyCode: keyCode), value.isFinite, value >= 0, value < 100_000 else { return nil }
         return Int(value)
     }
 }

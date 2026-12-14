@@ -16,16 +16,14 @@ struct PopoverView: View {
     @ObservedObject var permissions = PermissionsManager.shared
     @ObservedObject var battery = BatteryMonitor.shared
     @ObservedObject private var dashboardStore = DashboardStore.shared
-    var statusBarManager: StatusBarManager?
 
     @State private var showingResetDashboardConfirm = false
     @State private var isEditingDashboard: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// `editingWidgets` opens it as the menu bar icon's Edit Widgets does.
-    init(viewModel: FanControlViewModel, statusBarManager: StatusBarManager? = nil, editingWidgets: Bool = false) {
+    init(viewModel: FanControlViewModel, editingWidgets: Bool = false) {
         self.viewModel = viewModel
-        self.statusBarManager = statusBarManager
         _isEditingDashboard = State(initialValue: editingWidgets)
     }
 

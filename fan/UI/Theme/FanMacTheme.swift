@@ -111,7 +111,6 @@ enum FanMacSpacing {
     static let space4: CGFloat = 8
     static let space5: CGFloat = 12
     static let space6: CGFloat = 16
-    static let space7: CGFloat = 20
     static let space8: CGFloat = 24
 }
 
@@ -218,7 +217,9 @@ extension Binding where Value == Double {
         Binding(
             get: { wrappedValue },
             set: { newValue in
-                let steps = ((newValue - range.lowerBound) / step).rounded()
+                guard newValue.isFinite, step.isFinite, step > 0 else { return }
+                let clamped = Swift.min(range.upperBound, Swift.max(range.lowerBound, newValue))
+                let steps = ((clamped - range.lowerBound) / step).rounded()
                 wrappedValue = Swift.min(range.upperBound, Swift.max(range.lowerBound, range.lowerBound + steps * step))
             }
         )

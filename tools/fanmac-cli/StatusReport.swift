@@ -62,7 +62,7 @@ extension FanMacControl.Fan {
 }
 
 func temperatureText(_ celsius: Double?) -> String {
-    guard let celsius else { return "–" }
+    guard let celsius, celsius.isFinite else { return "–" }
     return "\(Int(celsius.rounded())) °C"
 }
 

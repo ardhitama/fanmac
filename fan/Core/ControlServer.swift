@@ -49,9 +49,15 @@ final class ControlServer {
             return
         }
         let bound = FanMacControl.withSocketAddress(socketPath) { bind(fd, $0, $1) }
-        guard bound == 0, chmod(socketPath, 0o600) == 0, listen(fd, 8) == 0 else {
+        guard bound == 0 else {
+            print("ControlServer: couldn’t bind \(socketPath): \(String(cString: strerror(errno)))")
+            close(fd)
+            return
+        }
+        guard chmod(socketPath, 0o600) == 0, listen(fd, 8) == 0 else {
             print("ControlServer: couldn’t listen on \(socketPath): \(String(cString: strerror(errno)))")
             close(fd)
+            unlink(socketPath)
             return
         }
         listenSocket = fd
@@ -169,6 +175,9 @@ final class ControlServer {
                 return "Give the speed in RPM, such as 3000."
             }
             if let fan = request.fan {
+                guard vm.numberOfFans > 0 else {
+                    return "FanMac hasn’t detected the fans yet. Try again in a moment."
+                }
                 guard (0..<vm.numberOfFans).contains(fan) else {
                     return vm.numberOfFans == 1
                         ? "This Mac has one fan."
@@ -193,12 +202,11 @@ final class ControlServer {
             if let maxSpeed = request.maxSpeed, maxSpeed <= 0 {
                 return "Give the max speed in RPM, such as 5000."
             }
-            if controller.mode != .automatic {
-                vm.setControlMode(.automatic)
-            }
-            if let start = request.speedUpFrom { vm.setAutoThreshold(start) }
-            if let maxSpeed = request.maxSpeed { vm.setAutoMaxSpeed(maxSpeed) }
-            if let response = request.response { vm.setAutoAggressiveness(response) }
+            controller.applyAutoSettings(
+                threshold: request.speedUpFrom,
+                maxSpeed: request.maxSpeed,
+                response: request.response
+            )
         }
         return nil
     }

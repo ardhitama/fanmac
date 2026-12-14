@@ -170,7 +170,12 @@ nonisolated enum FanMacControl {
         var data = Data()
         var buffer = [UInt8](repeating: 0, count: 4096)
         while data.count < maxMessageBytes {
-            let count = read(fd, &buffer, buffer.count)
+            let chunk = min(buffer.count, maxMessageBytes - data.count)
+            let count = read(fd, &buffer, chunk)
+            if count < 0 {
+                if errno == EINTR { continue }
+                break
+            }
             guard count > 0 else { break }
             data.append(contentsOf: buffer[0..<count])
             if let newline = data.firstIndex(of: 10) {
@@ -180,7 +185,7 @@ nonisolated enum FanMacControl {
         return nil
     }
 
-    /// Writes `data` and a newline, retrying short writes.
+    /// Writes `data` and a newline, retrying short writes and EINTR.
     @discardableResult
     static func writeMessage(_ data: Data, to fd: Int32) -> Bool {
         var message = data
@@ -190,7 +195,11 @@ nonisolated enum FanMacControl {
             var offset = 0
             while offset < raw.count {
                 let written = write(fd, base + offset, raw.count - offset)
-                if written <= 0 { return false }
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                if written == 0 { return false }
                 offset += written
             }
             return true

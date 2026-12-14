@@ -74,6 +74,9 @@ func parseOptions(_ args: ArraySlice<String>, allowed: Set<String>) -> (position
 
 func number<T: LosslessStringConvertible>(_ text: String, _ what: String) -> T {
     guard let value = T(text) else { usageError("\(what) must be a number, not “\(text)”.") }
+    if let d = value as? Double, !d.isFinite {
+        usageError("\(what) must be a finite number, not “\(text)”.")
+    }
     return value
 }
 

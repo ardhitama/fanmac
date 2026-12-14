@@ -28,10 +28,31 @@ final class DashboardStore: ObservableObject {
         self.defaults = defaults
         if let data = defaults.data(forKey: Self.storageKey),
            let saved = try? decoder.decode(DashboardLayout.self, from: data) {
-            layout = saved
+            layout = Self.sanitized(saved)
         } else {
             layout = Self.defaultLayout(hasBattery: BatteryMonitor.shared.hasBattery)
         }
+    }
+
+    /// Enforces layout invariants on decoded data: unique widget kinds,
+    /// `columns` in `1...2`, `columnSpan` in `1...2`, and no empty rows.
+    static func sanitized(_ raw: DashboardLayout) -> DashboardLayout {
+        var seenKinds = Set<DashboardWidgetKind>()
+        var rows: [DashboardRow] = []
+        for var row in raw.rows {
+            row.columns = min(2, max(1, row.columns))
+            var uniqueWidgets: [DashboardWidget] = []
+            for var widget in row.widgets {
+                guard seenKinds.insert(widget.kind).inserted else { continue }
+                widget.columnSpan = min(2, max(1, widget.columnSpan))
+                uniqueWidgets.append(widget)
+            }
+            if !uniqueWidgets.isEmpty {
+                row.widgets = uniqueWidgets
+                rows.append(row)
+            }
+        }
+        return DashboardLayout(rows: rows)
     }
 
   // MARK: - Default layout
@@ -105,8 +126,9 @@ final class DashboardStore: ObservableObject {
         guard !layout.placedKinds.contains(kind) else { return false }
         guard let index = layout.rows.firstIndex(where: { $0.id == rowID }) else { return false }
 
-        let widget = DashboardWidget(kind: kind)
+        var widget = DashboardWidget(kind: kind)
         let row = layout.rows[index]
+        widget.columnSpan = min(widget.columnSpan, row.columns)
         let used = row.widgets.reduce(0) { $0 + $1.columnSpan }
         guard used + widget.columnSpan <= row.columns else { return false }
 
@@ -129,14 +151,6 @@ final class DashboardStore: ObservableObject {
             layout.rows[rowIndex].widgets.removeAll { $0.kind == kind }
         }
         pruneEmptyRows()
-        persist()
-    }
-
-    func moveWidget(from source: IndexSet, to destination: Int, inRow rowID: UUID) {
-        guard let index = layout.rows.firstIndex(where: { $0.id == rowID }) else { return }
-        var widgets = layout.rows[index].widgets
-        widgets.move(fromOffsets: source, toOffset: destination)
-        layout.rows[index].widgets = widgets
         persist()
     }
 
@@ -174,36 +188,11 @@ final class DashboardStore: ObservableObject {
         persist()
     }
 
-    /// Moves a widget from one row to another at the given index.
-    func moveWidget(widgetID: UUID, toRow targetRowID: UUID, at index: Int) {
-        applyDrop(widgetID: widgetID, to: DropSlotID(rowID: targetRowID, index: index))
-    }
-
-    /// Reorders a widget within the same row.
-    func reorderWidget(widgetID: UUID, inRow rowID: UUID, toIndex index: Int) {
-        applyDrop(widgetID: widgetID, to: DropSlotID(rowID: rowID, index: index))
-    }
-
-    func setColumnSpan(widgetID: UUID, span: Int) {
-        for rowIndex in layout.rows.indices {
-            if let widgetIndex = layout.rows[rowIndex].widgets.firstIndex(where: { $0.id == widgetID }) {
-                layout.rows[rowIndex].widgets[widgetIndex].columnSpan = min(2, max(1, span))
-                normalizeRow(at: rowIndex)
-                persist()
-                return
-            }
-        }
-    }
-
     func isKindPlaced(_ kind: DashboardWidgetKind) -> Bool {
         layout.placedKinds.contains(kind)
     }
 
   // MARK: - Helpers
-
-    private func findWidget(id: UUID) -> DashboardWidget? {
-        locateWidget(id: id)?.2
-    }
 
     private func locateWidget(id: UUID) -> (rowIndex: Int, widgetIndex: Int, widget: DashboardWidget)? {
         for (ri, row) in layout.rows.enumerated() {

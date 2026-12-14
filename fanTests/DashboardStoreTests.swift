@@ -195,4 +195,40 @@ final class DashboardStoreTests: XCTestCase {
         XCTAssertTrue(DashboardWidgetKind.powerOrSystem.isAvailable(hasBattery: false, hasFans: true))
         XCTAssertFalse(DashboardWidgetKind.powerOrSystem.isAvailable(hasBattery: false, hasFans: false))
     }
+
+    /// Dragging the first widget in a row to the drop slot at the end of the
+    /// same row must resolve to that slot (previously rejected because
+    /// slotWouldDuplicate compared pre-removal index against post-removal count).
+    func testResolveDropSlotAllowsDraggingToEndOfSameRow() {
+        let rowID = UUID()
+        let endSlot = DropSlotID(rowID: rowID, index: 2)
+        let frames: [DropSlotID: CGRect] = [
+            DropSlotID(rowID: rowID, index: 0): CGRect(x: 0, y: 0, width: 300, height: 12),
+            endSlot: CGRect(x: 0, y: 120, width: 300, height: 12),
+        ]
+        let layout = DashboardLayout(rows: [
+            DashboardRow(id: rowID, columns: 2, widgets: [
+                DashboardWidget(kind: .cpuTemperature),
+                DashboardWidget(kind: .gpuTemperature),
+            ])
+        ])
+        let firstID = layout.rows[0].widgets[0].id
+        let resolved = DashboardLayoutEngine.resolveDropSlot(
+            at: CGPoint(x: 150, y: 126),
+            slotFrames: frames,
+            excludingWidgetID: firstID,
+            layout: layout
+        )
+        XCTAssertEqual(resolved, endSlot)
+    }
+
+    /// An empty 1-column row must accept full-width widgets whose default span is 2.
+    func testAddFullWidthWidgetToEmptyOneColumnRow() {
+        defaults.removeObject(forKey: "dashboardLayout")
+        let store = DashboardStore(defaults: defaults)
+        store.addRow(columns: 1)
+        let rowID = store.layout.rows.last!.id
+        XCTAssertTrue(store.addWidget(.systemInfo, toRow: rowID))
+        XCTAssertTrue(store.isKindPlaced(.systemInfo))
+    }
 }

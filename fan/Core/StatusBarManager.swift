@@ -24,6 +24,10 @@ class StatusBarManager: ObservableObject {
     private var popoverCloseObserver: PopoverCloseObserver?
     /// Closes the popover on a click in another app, while it's open.
     private var outsideClicks: Any?
+    /// Prevents re-clicking the status item while the popover is open from
+    /// dismissing on mouse-down and reopening on mouse-up.
+    private var popoverGate = StatusBarPopoverGate()
+    private var lastRenderedText: String?
     /// The app icon's pinwheel, a template image in the asset catalog
     /// (`scripts/generate-app-icon.py` draws it), so the system tints it to
     /// match every other menu-bar glyph. It is intentionally static: a
@@ -35,7 +39,6 @@ class StatusBarManager: ObservableObject {
     private var cachedFanSpeeds: [Int] = []
     private var cachedFanMinRPM: [Int] = []
     private var cachedFanMaxRPM: [Int] = []
-    private var displayFanSpeedMax: Int = 0
     private var currentTemperature: Double?
     private var displayMode: String = "temperature"
 
@@ -82,11 +85,18 @@ class StatusBarManager: ObservableObject {
             // Release the SwiftUI hierarchy (and its Metal pipeline / animations)
             // the moment the popover closes — NSPopover otherwise retains its
             // contentViewController and keeps rendering it in the background.
-            let observer = PopoverCloseObserver { [weak self] in
-                guard let self else { return }
-                self.popover?.contentViewController = nil
-                self.stopWatchingOutsideClicks()
-            }
+            let observer = PopoverCloseObserver(
+                shouldClose: { [weak self] in
+                    guard let self else { return true }
+                    return self.shouldAllowTransientClose(for: NSApp.currentEvent)
+                },
+                onClose: { [weak self] in
+                    guard let self else { return }
+                    self.recordPopoverClosed(for: NSApp.currentEvent)
+                    self.popover?.contentViewController = nil
+                    self.stopWatchingOutsideClicks()
+                }
+            )
             popover.delegate = observer
             self.popoverCloseObserver = observer
             self.popover = popover
@@ -115,6 +125,7 @@ class StatusBarManager: ObservableObject {
         button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         button.action = #selector(statusBarButtonClicked(_:))
         button.target = self
+        lastRenderedText = nil
         
         ensurePopoverExists()
     }
@@ -162,7 +173,6 @@ class StatusBarManager: ObservableObject {
             self.cachedFanSpeeds = fanSpeeds
             self.cachedFanMinRPM = fanMinSpeeds
             self.cachedFanMaxRPM = fanMaxSpeeds
-            self.displayFanSpeedMax = fanSpeeds.max() ?? 0
             self.currentTemperature = temperature
             self.updateDisplay()
         }
@@ -170,24 +180,11 @@ class StatusBarManager: ObservableObject {
 
     /// Mean utilization in \([0,100]\) across fans using each fan's SMC min/max span.
     private func averageFanLoadPercent() -> Int {
-        guard !cachedFanSpeeds.isEmpty else { return 0 }
-        var sum = 0.0
-        var count = 0
-        for i in 0..<cachedFanSpeeds.count {
-            let mn = i < cachedFanMinRPM.count ? cachedFanMinRPM[i] : cachedFanMinRPM.first ?? FanRPMBounds.fallbackMinWhenSMCUnreadable
-            guard i < cachedFanMaxRPM.count else { continue }
-            let mx = cachedFanMaxRPM[i]
-            guard mx > mn else { continue }
-            let p = Double(cachedFanSpeeds[i] - mn) / Double(mx - mn)
-            sum += min(1.0, max(0.0, p))
-            count += 1
-        }
-        guard count > 0 else {
-            let ref = cachedFanMaxRPM.max() ?? FanRPMBounds.fallbackMaxWhenSMCUnreadable
-            guard ref > 0 else { return 0 }
-            return min(100, max(0, Int(round(Double(displayFanSpeedMax) / Double(ref) * 100))))
-        }
-        return Int(min(100, max(0, round(sum / Double(count) * 100))))
+        FanRPMBounds.averageLoadPercent(
+            speeds: cachedFanSpeeds,
+            minSpeeds: cachedFanMinRPM,
+            maxSpeeds: cachedFanMaxRPM
+        )
     }
 
     func setDisplayMode(_ mode: String) {
@@ -210,6 +207,8 @@ class StatusBarManager: ObservableObject {
         guard let button = statusItem?.button else { return }
         
         let text = getDisplayText()
+        guard text != lastRenderedText else { return }
+        lastRenderedText = text
         // With no text, the icon stands alone, without a title's padding.
         button.imagePosition = text.isEmpty ? .imageOnly : .imageLeft
         // VoiceOver names the app, then reads what the title shows.
@@ -269,10 +268,20 @@ class StatusBarManager: ObservableObject {
 
     @objc private func statusBarButtonClicked(_ sender: NSButton) {
         let event = NSApp.currentEvent
-        if event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true {
+        let isSecondary = event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true
+        switch popoverGate.actionForButtonClick(
+            isPopoverShown: popover?.isShown == true,
+            isSecondaryClick: isSecondary,
+            eventNumber: event?.eventNumber
+        ) {
+        case .showMenu:
             showMenu()
-        } else {
-            togglePopover()
+        case .showPopover:
+            showPopover(editingWidgets: false)
+        case .closePopover:
+            closePopover()
+        case .ignoreAlreadyDismissed:
+            break
         }
     }
 
@@ -282,44 +291,18 @@ class StatusBarManager: ObservableObject {
     func contextMenu() -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
-
-        let editItem = NSMenuItem(
-            title: "Edit Widgets",
-            action: #selector(contextMenuEditWidgets),
-            keyEquivalent: ""
-        )
-        editItem.target = self
-        editItem.isEnabled = canEditWidgets()
-        menu.addItem(editItem)
-
+        func item(_ title: String, _ action: Selector, key: String = "", enabled: Bool = true) -> NSMenuItem {
+            let entry = NSMenuItem(title: title, action: action, keyEquivalent: key)
+            entry.target = self
+            entry.isEnabled = enabled
+            return entry
+        }
+        menu.addItem(item("Edit Widgets", #selector(contextMenuEditWidgets), enabled: canEditWidgets()))
         menu.addItem(.separator())
-
-        let settingsItem = NSMenuItem(
-            title: "Settings…",
-            action: #selector(contextMenuOpenSettings),
-            keyEquivalent: ","
-        )
-        settingsItem.target = self
-        menu.addItem(settingsItem)
-
-        let hideItem = NSMenuItem(
-            title: "Hide Menu Bar Icon",
-            action: #selector(contextMenuHideIcon),
-            keyEquivalent: ""
-        )
-        hideItem.target = self
-        menu.addItem(hideItem)
-
+        menu.addItem(item("Settings…", #selector(contextMenuOpenSettings), key: ","))
+        menu.addItem(item("Hide Menu Bar Icon", #selector(contextMenuHideIcon)))
         menu.addItem(.separator())
-
-        let quitItem = NSMenuItem(
-            title: "Quit FanMac",
-            action: #selector(contextMenuQuitApp),
-            keyEquivalent: "q"
-        )
-        quitItem.target = self
-        menu.addItem(quitItem)
-
+        menu.addItem(item("Quit FanMac", #selector(contextMenuQuitApp), key: "q"))
         return menu
     }
 
@@ -349,14 +332,6 @@ class StatusBarManager: ObservableObject {
         onQuitApp?()
     }
 
-    private func togglePopover() {
-        if popover?.isShown == true {
-            closePopover()
-        } else {
-            showPopover(editingWidgets: false)
-        }
-    }
-
     private func showPopover(editingWidgets: Bool) {
         guard let button = statusItem?.button, let popover, !popover.isShown else { return }
         // Content is built on open and released on close, so the SwiftUI
@@ -365,6 +340,7 @@ class StatusBarManager: ObservableObject {
             print("StatusBar: Popover content provider is nil")
             return
         }
+        popoverGate.reset()
         popover.contentViewController = popoverContentProvider(editingWidgets)
 
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
@@ -382,13 +358,34 @@ class StatusBarManager: ObservableObject {
         stopWatchingOutsideClicks()
         outsideClicks = NSEvent.addGlobalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.closePopover() }
+        ) { [weak self] event in
+            MainActor.assumeIsolated {
+                guard let self, !self.isClickOnStatusButton(event) else { return }
+                self.closePopover()
+            }
         }
     }
     
     func closePopover() {
-        popover?.performClose(nil)
+        popover?.close()
+    }
+
+    private func isClickOnStatusButton(_ event: NSEvent?) -> Bool {
+        guard let event else { return false }
+        let isMouseDown = event.type == .leftMouseDown || event.type == .rightMouseDown
+        guard isMouseDown, let buttonWindow = statusItem?.button?.window else { return false }
+        return event.window === buttonWindow || buttonWindow.frame.contains(NSEvent.mouseLocation)
+    }
+
+    private func shouldAllowTransientClose(for event: NSEvent?) -> Bool {
+        popoverGate.shouldAllowTransientClose(isMouseDownOnStatusButton: isClickOnStatusButton(event))
+    }
+
+    private func recordPopoverClosed(for event: NSEvent?) {
+        popoverGate.recordDidClose(
+            isMouseDownOnStatusButton: isClickOnStatusButton(event),
+            eventNumber: event?.eventNumber
+        )
     }
 
     private func stopWatchingOutsideClicks() {
@@ -402,11 +399,69 @@ class StatusBarManager: ObservableObject {
     }
 }
 
+/// Pure click/dismiss coordinator for the status bar popover.
+///
+/// Clicking the status item while its transient popover is open delivers a
+/// mouse-down (which transient dismissal sees as a click outside the popover)
+/// followed by a mouse-up (which fires the status item's button action).
+/// Blocking transient close on a status-button mouse-down keeps `isShown` true
+/// so the button action closes it cleanly; recording `eventNumber` if macOS
+/// still dismissed it on mouse-down prevents the matching mouse-up from
+/// reopening it, without breaking fast re-clicks (which have a new eventNumber)
+/// or slow press-and-hold clicks (which share the same eventNumber).
+nonisolated struct StatusBarPopoverGate {
+    enum ButtonAction: Equatable {
+        case showMenu
+        case showPopover
+        case closePopover
+        case ignoreAlreadyDismissed
+    }
+
+    private(set) var dismissedButtonEventNumber: Int?
+
+    mutating func reset() {
+        dismissedButtonEventNumber = nil
+    }
+
+    func shouldAllowTransientClose(isMouseDownOnStatusButton: Bool) -> Bool {
+        !isMouseDownOnStatusButton
+    }
+
+    mutating func recordDidClose(isMouseDownOnStatusButton: Bool, eventNumber: Int?) {
+        if isMouseDownOnStatusButton, let eventNumber {
+            dismissedButtonEventNumber = eventNumber
+        }
+    }
+
+    mutating func actionForButtonClick(
+        isPopoverShown: Bool,
+        isSecondaryClick: Bool,
+        eventNumber: Int?
+    ) -> ButtonAction {
+        if isSecondaryClick {
+            dismissedButtonEventNumber = nil
+            return .showMenu
+        }
+        if let dismissed = dismissedButtonEventNumber {
+            dismissedButtonEventNumber = nil
+            if let eventNumber, eventNumber == dismissed {
+                return .ignoreAlreadyDismissed
+            }
+        }
+        return isPopoverShown ? .closePopover : .showPopover
+    }
+}
+
 /// Releases popover content when the popover closes. NSPopover retains its
 /// contentViewController, so without this the SwiftUI hierarchy keeps rendering
 /// (and holding a Metal pipeline) while the popover is hidden.
 private final class PopoverCloseObserver: NSObject, NSPopoverDelegate {
+    private let shouldClose: () -> Bool
     private let onClose: () -> Void
-    init(onClose: @escaping () -> Void) { self.onClose = onClose }
+    init(shouldClose: @escaping () -> Bool, onClose: @escaping () -> Void) {
+        self.shouldClose = shouldClose
+        self.onClose = onClose
+    }
+    func popoverShouldClose(_ popover: NSPopover) -> Bool { shouldClose() }
     func popoverDidClose(_ notification: Notification) { onClose() }
 }

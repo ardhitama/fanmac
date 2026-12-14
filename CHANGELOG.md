@@ -2,6 +2,19 @@
 
 All notable changes to FanMac will be documented in this file.
 
+## [1.0.1] - 2026-12-14
+
+### Fixes
+- **Clicking the menu bar icon while the popover is open closes it**: previously, the transient popover closed on mouse-down and immediately reopened on mouse-up.
+- **Battery capacity and health on newer macOS**: reads `DesignCapacity`, `NominalChargeCapacity`, `AppleRawMaxCapacity` and `AppleRawCurrentCapacity` from `AppleSmartBattery`'s nested `BatteryData` dictionary as well as the top level, so Health and Capacity show accurately instead of defaulting to 100%.
+- **Sleep and quit fan hand-back edge cases**: clears queued targets on sleep even when a previous write is still in flight, cancels pending wake retries on sleep or quit, prevents orphaned Auto timers, avoids claiming FanMac control when the initial write fails, and skips redundant writes when `fanmac auto` changes multiple curve settings at once.
+- **Dashboard drag-and-drop and layout safety**: allows dragging a widget to the end of its own row, allows adding full-width widgets to an empty 1-column row, sanitizes persisted layouts on load, and fixes slider snapping at non-multiple upper bounds and the stuck manual-slider spinner.
+- **Root helper and CLI hardening**: `smc-helper` checks the SMC firmware result byte on reads and writes, validates integer arguments strictly, avoids signed-shift UB, and skips the 200 ms unlock sleep when a fan is already in manual mode; `fanmac` rejects non-finite numeric arguments and handles `EINTR` on socket reads/writes.
+
+### Performance
+- **Faster SMC polling**: caches hardware-absent SMC keys (`0x84`), precomputes 4-character key codes, parses SMC bytes without per-read heap allocations, caches constant fan min/max limits once read, and skips unchanged status bar redraws.
+- **Faster steady-state fan writes**: `smc-helper` skips the 200 ms mode-unlock verification delay when the fan is already in manual mode (falling back to full unlock on firmware rejection).
+
 ## [1.0.0] - 2026-11-21
 
 FanMac's first stable release: a menu bar app and `fanmac` command that monitor a Mac's temperatures and control its fans, for macOS 26.1 or later on Apple Silicon and Intel.

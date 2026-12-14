@@ -32,20 +32,9 @@ struct BatteryInfo {
     var designCapacity: Int? = nil  // mAh
     var maxCapacity: Int? = nil  // mAh (actual current max)
     var currentCapacity: Int? = nil  // mAh
-    var fullyCharged: Bool = false
     var systemLoadWatts: Double? = nil  // whole Mac, from the battery's power telemetry
     var adapterWatts: Int? = nil  // the connected adapter's rating
 
-    var healthDescription: String {
-        if health >= 80 {
-            return "Good"
-        } else if health >= 60 {
-            return "Fair"
-        } else {
-            return "Poor"
-        }
-    }
-    
     var formattedTimeRemaining: String? {
         guard let time = timeRemaining, time > 0 else { return nil }
         let hours = time / 60
@@ -142,10 +131,6 @@ class BatteryMonitor: ObservableObject {
             newInfo.isPluggedIn = (powerSource == kIOPSACPowerValue)
         }
 
-        if let fullyCharged = info[kIOPSIsChargedKey] as? Bool {
-            newInfo.fullyCharged = fullyCharged
-        }
-
         if let timeToEmpty = info[kIOPSTimeToEmptyKey] as? Int, timeToEmpty > 0 {
             newInfo.timeRemaining = timeToEmpty
         } else if let timeToFull = info[kIOPSTimeToFullChargeKey] as? Int, timeToFull > 0 {
@@ -166,100 +151,107 @@ class BatteryMonitor: ObservableObject {
     }
 
     private func getDetailedBatteryInfo(_ info: inout BatteryInfo) {
-        // Access AppleSmartBattery for detailed info
+        // Read only the needed properties (copying all properties with
+        // IORegistryEntryCreateCFProperties serializes huge PortControllerInfo
+        // and IOReportLegend blobs and is ~3x slower).
         let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
         guard service != 0 else { return }
         defer { IOObjectRelease(service) }
-        
-        // Cycle Count
-        if let cycleCount = getIORegistryProperty(service: service, key: "CycleCount") as? Int {
+
+        func prop(_ key: CFString) -> Any? {
+            IORegistryEntryCreateCFProperty(service, key, kCFAllocatorDefault, 0)?.takeRetainedValue()
+        }
+
+        var props: [String: Any] = [:]
+        // BatteryData holds all four capacity keys in one call on modern macOS.
+        if let bd = prop("BatteryData" as CFString) as? [String: Any] {
+            props["BatteryData"] = bd
+        } else {
+            for key in ["DesignCapacity", "NominalChargeCapacity", "AppleRawMaxCapacity", "AppleRawCurrentCapacity"] {
+                if let v = prop(key as CFString) { props[key] = v }
+            }
+        }
+        let scalarKeys: [CFString] = [
+            "CycleCount" as CFString,
+            "Temperature" as CFString,
+            "Voltage" as CFString,
+            "InstantAmperage" as CFString,
+            "PowerTelemetryData" as CFString,
+            "BatteryInstalled" as CFString,
+            "PermanentFailureStatus" as CFString,
+        ]
+        for key in scalarKeys {
+            if let v = prop(key) { props[key as String] = v }
+        }
+        if props["InstantAmperage"] == nil, let v = prop("Amperage" as CFString) {
+            props["Amperage"] = v
+        }
+        if info.isPluggedIn, let v = prop("AdapterDetails" as CFString) {
+            props["AdapterDetails"] = v
+        }
+
+        Self.applyDetailedProperties(props, to: &info)
+    }
+
+    /// Applies `AppleSmartBattery` IORegistry properties. Newer macOS versions
+    /// move capacity keys (`DesignCapacity`, `NominalChargeCapacity`, etc.)
+    /// into the nested `BatteryData` dictionary, so both locations are checked.
+    static func applyDetailedProperties(_ props: [String: Any], to info: inout BatteryInfo) {
+        let batteryData = props["BatteryData"] as? [String: Any]
+        func intProperty(_ key: String) -> Int? {
+            (props[key] as? Int) ?? (batteryData?[key] as? Int)
+        }
+
+        if let cycleCount = intProperty("CycleCount") {
             info.cycleCount = cycleCount
         }
-        
-        // Design Capacity (original capacity in mAh)
-        if let designCap = getIORegistryProperty(service: service, key: "DesignCapacity") as? Int {
+        if let designCap = intProperty("DesignCapacity") {
             info.designCapacity = designCap
         }
-        
-        // NominalChargeCapacity is what Apple uses for "Maximum Capacity" percentage
-        // This matches the value shown in System Information
-        if let nominalCap = getIORegistryProperty(service: service, key: "NominalChargeCapacity") as? Int {
+        if let nominalCap = intProperty("NominalChargeCapacity") ?? intProperty("AppleRawMaxCapacity") {
             info.maxCapacity = nominalCap
-            // Calculate health: this matches Apple's "Maximum Capacity" in System Info
             if let designCap = info.designCapacity, designCap > 0 {
-                info.health = (nominalCap * 100) / designCap
-            }
-        } else if let rawMaxCap = getIORegistryProperty(service: service, key: "AppleRawMaxCapacity") as? Int {
-            // Fallback to AppleRawMaxCapacity if NominalChargeCapacity not available
-            info.maxCapacity = rawMaxCap
-            if let designCap = info.designCapacity, designCap > 0 {
-                info.health = (rawMaxCap * 100) / designCap
+                info.health = max(0, (nominalCap * 100) / designCap)
             }
         }
-        
-        // Current capacity in mAh
-        if let rawCurrentCap = getIORegistryProperty(service: service, key: "AppleRawCurrentCapacity") as? Int {
+        if let rawCurrentCap = intProperty("AppleRawCurrentCapacity") {
             info.currentCapacity = rawCurrentCap
         }
-        
-        // Temperature (in 0.1 Kelvin units, e.g., 3060 = 306.0K = 32.85°C)
-        if let temp = getIORegistryProperty(service: service, key: "Temperature") as? Int {
-            // Temperature is in deciKelvin (0.1K units)
-            // Convert: (temp / 10) - 273.15 = Celsius
+        if let temp = props["Temperature"] as? Int {
+            // deciKelvin (0.1 K units, e.g., 3060 = 306.0 K = 32.85 °C)
             info.temperature = (Double(temp) / 10.0) - 273.15
         }
-        
-        // Voltage in mV, convert to V
-        if let voltage = getIORegistryProperty(service: service, key: "Voltage") as? Int {
-            info.voltage = Double(voltage) / 1000.0  // Convert mV to V
+        if let voltage = props["Voltage"] as? Int {
+            info.voltage = Double(voltage) / 1000.0
         }
-        
-        // Amperage - stored as unsigned 64-bit representing negative values when discharging
-        // Try multiple casting approaches since IORegistry can return different types
-        let amperageValue = getIORegistryProperty(service: service, key: "InstantAmperage") 
-            ?? getIORegistryProperty(service: service, key: "Amperage")
-        
-        if let amperage = amperageValue {
-            // Try to get the raw value and convert to signed
+        if let amperage = props["InstantAmperage"] ?? props["Amperage"] {
             if let uint64Val = amperage as? UInt64 {
                 info.amperage = Int(Int64(bitPattern: uint64Val))
             } else if let int64Val = amperage as? Int64 {
                 info.amperage = Int(int64Val)
             } else if let nsNumber = amperage as? NSNumber {
-                // NSNumber fallback - get the int64 value
-                let val = nsNumber.int64Value
-                info.amperage = Int(val)
+                info.amperage = Int(nsNumber.int64Value)
             }
         }
-        
+
         info.systemLoadWatts = BatteryInfo.systemLoadWatts(
-            telemetry: getIORegistryProperty(service: service, key: "PowerTelemetryData") as? [String: Any]
+            telemetry: props["PowerTelemetryData"] as? [String: Any]
         )
         if info.isPluggedIn,
-           let adapter = getIORegistryProperty(service: service, key: "AdapterDetails") as? [String: Any],
+           let adapter = props["AdapterDetails"] as? [String: Any],
            let watts = adapter["Watts"] as? Int, watts > 0 {
             info.adapterWatts = watts
         }
 
-        // Battery Condition - matches Apple's System Information criteria
-        // "Service Recommended" when Maximum Capacity drops to 80% or below
-        if let condition = getIORegistryProperty(service: service, key: "BatteryInstalled") as? Bool, !condition {
+        if let installed = props["BatteryInstalled"] as? Bool, !installed {
             info.condition = "Not Installed"
-        } else if let permanentFailure = getIORegistryProperty(service: service, key: "PermanentFailureStatus") as? Int, permanentFailure != 0 {
+        } else if let permanentFailure = props["PermanentFailureStatus"] as? Int, permanentFailure != 0 {
             info.condition = "Service Battery"
         } else if info.health <= 80 {
             info.condition = "Service Recommended"
         } else {
             info.condition = "Normal"
         }
-    }
-    
-    private func getIORegistryProperty(service: io_service_t, key: String) -> Any? {
-        let cfKey = key as CFString
-        guard let value = IORegistryEntryCreateCFProperty(service, cfKey, kCFAllocatorDefault, 0) else {
-            return nil
-        }
-        return value.takeRetainedValue()
     }
     
     deinit {

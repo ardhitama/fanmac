@@ -181,6 +181,7 @@ struct FanSpeedView: View {
                     if Int(newValue) != viewModel.manualSpeed {
                         isApplying = true
                         viewModel.setManualSpeed(Int(newValue))
+                        isApplying = false
                     }
                 }
             }

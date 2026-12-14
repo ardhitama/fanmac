@@ -29,23 +29,28 @@ nonisolated enum FanCurve {
     ) -> Int {
         let floor = Double(floorRPM)
         let ceiling = Double(max(floorRPM, ceilingRPM))
+        guard temperature.isFinite else {
+            return temperature == .infinity ? Int(ceiling) : floorRPM
+        }
+        let safeThreshold = threshold.isFinite ? threshold : fullSpeedTemperature
+        let safeResponse = response.isFinite ? response : neutralResponse
 
         let ratio: Double
         if temperature >= fullSpeedTemperature {
             ratio = 1
-        } else if temperature <= threshold {
+        } else if temperature <= safeThreshold {
             ratio = 0
         } else {
-            ratio = (temperature - threshold) / (fullSpeedTemperature - threshold)
+            ratio = (temperature - safeThreshold) / (fullSpeedTemperature - safeThreshold)
         }
         let curve = floor + (ceiling - floor) * ratio
 
         let target: Double
-        if response <= neutralResponse {
-            let blend = max(0, response) / neutralResponse
+        if safeResponse <= neutralResponse {
+            let blend = max(0, safeResponse) / neutralResponse
             target = floor * (1 - blend) + curve * blend
         } else {
-            let blend = min(1, (response - neutralResponse) / (responseRange.upperBound - neutralResponse))
+            let blend = min(1, (safeResponse - neutralResponse) / (responseRange.upperBound - neutralResponse))
             target = curve * (1 - blend) + ceiling * blend
         }
         return Int(max(floor, min(target, ceiling)))
@@ -87,18 +92,22 @@ nonisolated enum FanCurve {
     /// the speeds `target` gives: a quieter response never reaches `ceilingRPM`,
     /// and a faster one runs the fans above `floorRPM` even when cool.
     static func summary(threshold: Double, response: Double, floorRPM: Int, ceilingRPM: Int) -> String {
-        let start = Int(threshold)
+        let clampedThreshold = threshold.isFinite
+            ? min(fullSpeedTemperature, max(0, threshold))
+            : fullSpeedTemperature
+        let safeResponse = response.isFinite ? response : neutralResponse
+        let start = Int(clampedThreshold)
         let full = Int(fullSpeedTemperature)
-        if response <= responseRange.lowerBound + 0.05 {
+        if safeResponse <= responseRange.lowerBound + 0.05 {
             return "Fans stay at their minimum speed at every temperature."
         }
         func speed(at temperature: Double) -> Int {
-            target(temperature: temperature, threshold: threshold, response: response,
+            target(temperature: temperature, threshold: clampedThreshold, response: safeResponse,
                    floorRPM: floorRPM, ceilingRPM: ceilingRPM)
         }
-        let low = speed(at: min(threshold, fullSpeedTemperature - 1))
+        let low = speed(at: min(clampedThreshold, fullSpeedTemperature - 1))
         let high = speed(at: fullSpeedTemperature)
-        if response >= responseRange.upperBound - 0.05 || low >= high {
+        if safeResponse >= responseRange.upperBound - 0.05 || low >= high {
             return "Fans run at \(high.formatted()) RPM at every temperature."
         }
         let cool = low <= floorRPM
@@ -107,7 +116,7 @@ nonisolated enum FanCurve {
             ? "\(cool) until \(full) °C, then run at \(high.formatted()) RPM."
             : "\(cool) up to \(start) °C, then speed up to reach \(high.formatted()) RPM at \(full) °C."
         guard high < max(floorRPM, ceilingRPM) else { return curve }
-        return curve + " \(responseLabel(response)) keeps them under Max speed, \(ceilingRPM.formatted()) RPM."
+        return curve + " \(responseLabel(safeResponse)) keeps them under Max speed, \(ceilingRPM.formatted()) RPM."
     }
 }
 
@@ -119,6 +128,10 @@ nonisolated enum TemperatureLevel: Equatable {
     case hot
 
     init(celsius: Double) {
+        if celsius.isNaN {
+            self = .cool
+            return
+        }
         switch celsius {
         case ..<50: self = .cool
         case ..<70: self = .normal

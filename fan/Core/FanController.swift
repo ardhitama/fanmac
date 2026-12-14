@@ -139,8 +139,6 @@ class FanController: ObservableObject {
     @Published var autoMaxSpeed: Int = 4500
     @Published var autoAggressiveness: Double = 1.5  // 0.0 = always min, 1.5 = temp-based, 3.0 = always max
     @Published var isControlEnabled = false
-    @Published var lastWriteSuccess = false
-    @Published var statusMessage: String = ""
     /// When Auto sends a new speed; see `AutoSpeedGate`.
     private var autoSpeeds = AutoSpeedGate()
     /// Per-fan targets the helper last applied; empty while macOS controls the fans.
@@ -155,6 +153,7 @@ class FanController: ObservableObject {
 
     private weak var systemMonitor: SystemMonitor?
     private var autoControlTimer: Timer?
+    private var autoControlGeneration = 0
     private var cancellables = Set<AnyCancellable>()
 
     /// Serializes privileged-helper invocations off the main thread so a slider
@@ -272,6 +271,7 @@ class FanController: ObservableObject {
 
     deinit {
         stopAutoControl()
+        cancelWakeReapply()
     }
 
     // MARK: - Hardware-derived clamps
@@ -355,6 +355,15 @@ class FanController: ObservableObject {
 
     // MARK: - Lifecycle
 
+    private func activateManualControl() {
+        enableManualMode()
+        ensureManualSpeedsSize()
+        if !perFanManualControl {
+            syncManualSpeedsFromUnified()
+        }
+        applyManualTargets()
+    }
+
     private func applyInitialSettings() {
         print("FanController: Applying initial settings - mode: \(mode)")
         guard !sleptSinceReapply else {
@@ -363,12 +372,7 @@ class FanController: ObservableObject {
         }
         switch mode {
         case .manual:
-            enableManualMode()
-            ensureManualSpeedsSize()
-            if !perFanManualControl {
-                syncManualSpeedsFromUnified()
-            }
-            applyManualTargets()
+            activateManualControl()
         case .automatic:
             startAutoControl()
         }
@@ -398,30 +402,29 @@ class FanController: ObservableObject {
 
     func reapplySettings() {
         print("FanController: Reapplying settings after wake - mode: \(mode)")
+        guard !helperGate.isClosed else { return }
         guard let monitor = systemMonitor, monitor.numberOfFans > 0 else {
             if hasNoFans { return }
             print("FanController: No fans detected yet, retrying in 2 seconds...")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-                self?.reapplySettings()
+            cancelWakeReapply()
+            let retry = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.wakeReapply = nil
+                self.reapplySettings()
             }
+            wakeReapply = retry
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: retry)
             return
         }
 
         sleptSinceReapply = false
         switch mode {
         case .manual:
-            enableManualMode()
-            ensureManualSpeedsSize()
-            if !perFanManualControl {
-                syncManualSpeedsFromUnified()
-            }
-            applyManualTargets()
+            activateManualControl()
             print("FanController: Manual mode reapplied")
         case .automatic:
-            enableManualMode()
-            startAutoControl()
             autoSpeeds.reset()
-            updateAutoControl()
+            startAutoControl()
             print("FanController: Auto mode reapplied")
         }
     }
@@ -508,24 +511,15 @@ class FanController: ObservableObject {
             startAutoControl()
         } else {
             stopAutoControl()
-            enableManualMode()
-            ensureManualSpeedsSize()
-            if !perFanManualControl {
-                syncManualSpeedsFromUnified()
-            }
-            applyManualTargets()
+            activateManualControl()
         }
 
         saveSettings()
     }
 
     private func enableManualMode() {
-        guard systemMonitor != nil else {
-            statusMessage = "No system monitor available"
-            return
-        }
+        guard systemMonitor != nil, !helperGate.isClosed, !sleptSinceReapply else { return }
         isControlEnabled = true
-        statusMessage = "Manual control enabled"
         print("Fan Control: Manual control enabled")
     }
 
@@ -537,8 +531,11 @@ class FanController: ObservableObject {
         cancelWakeReapply()
         sleptSinceReapply = true
         stopAutoControl()
+        pendingTargets = nil
         // Nobody is there to answer a password prompt as the Mac sleeps.
-        if isControlEnabled { restoreAutomaticControl(allowPrompt: false) }
+        // Also hand back if a write is still in flight on applyQueue so the
+        // hand-back runs after it instead of leaving fans held through sleep.
+        if isControlEnabled || isWritingTargets { restoreAutomaticControl(allowPrompt: false) }
     }
 
     func restoreAutomaticControl(allowPrompt: Bool = true) {
@@ -563,7 +560,6 @@ class FanController: ObservableObject {
                 self.isHandingBack = false
                 if let failure {
                     self.lastFailure = FanControlFailure(operation: .restoreSystemControl, reason: failure)
-                    self.statusMessage = "Failed to restore auto mode"
                     print("Fan Control: Failed to restore auto mode")
                 } else {
                     self.isControlEnabled = false
@@ -574,7 +570,6 @@ class FanController: ObservableObject {
                     self.fansReadHeld = false
                     self.targetsReadBack = false
                     self.lastFailure = nil
-                    self.statusMessage = "Automatic mode restored"
                     print("Fan Control: Automatic mode restored")
                 }
             }
@@ -582,16 +577,7 @@ class FanController: ObservableObject {
     }
 
     private func applyManualTargets(onlyIfChanged: Bool = false) {
-        guard let monitor = systemMonitor else {
-            statusMessage = "No system monitor"
-            lastWriteSuccess = false
-            return
-        }
-        guard monitor.numberOfFans > 0 else {
-            statusMessage = "No fans detected"
-            lastWriteSuccess = false
-            return
-        }
+        guard let monitor = systemMonitor, monitor.numberOfFans > 0 else { return }
 
         ensureManualSpeedsSize()
         var targets: [Int] = []
@@ -616,14 +602,7 @@ class FanController: ObservableObject {
         // would take them again. The wake reapply sends the saved settings.
         guard !sleptSinceReapply else { return }
         if onlyIfChanged, targets == (pendingTargets ?? writingTargets ?? appliedTargets) { return }
-        guard let monitor = systemMonitor else {
-            statusMessage = "No system monitor"
-            lastWriteSuccess = false
-            return
-        }
-        guard monitor.numberOfFans > 0, targets.count == monitor.numberOfFans else {
-            statusMessage = "Fan target mismatch"
-            lastWriteSuccess = false
+        guard let monitor = systemMonitor, monitor.numberOfFans > 0, targets.count == monitor.numberOfFans else {
             return
         }
 
@@ -635,7 +614,8 @@ class FanController: ObservableObject {
 
     /// Writes the pending targets, then any that arrived meanwhile.
     private func writeNextTargets() {
-        guard let targets = pendingTargets else {
+        guard !sleptSinceReapply, !helperGate.isClosed, let targets = pendingTargets else {
+            pendingTargets = nil
             isWritingTargets = false
             return
         }
@@ -665,8 +645,9 @@ class FanController: ObservableObject {
                 self.writingTargets = nil
                 if let failure {
                     self.lastFailure = FanControlFailure(operation: .setSpeed, reason: failure)
-                    self.statusMessage = "Failed to set fan speed"
-                    self.lastWriteSuccess = false
+                    // If FanMac has never successfully applied a target, macOS
+                    // still holds the fans; don't report them as FanMac's.
+                    if self.appliedTargets.isEmpty { self.isControlEnabled = false }
                     // Targets that arrived while the prompt was up would ask
                     // for the password again at once.
                     if failure == .notAuthorized { self.pendingTargets = nil }
@@ -680,8 +661,6 @@ class FanController: ObservableObject {
                     // target; the next one that matches arms the check.
                     self.targetsReadBack = self.targetsMatch(self.systemMonitor?.fanTargets ?? [])
                     self.lastFailure = nil
-                    self.statusMessage = "Fan targets RPM — \(parts)"
-                    self.lastWriteSuccess = true
                     print("Fan Control: \(parts)")
                 }
                 self.writeNextTargets()
@@ -701,7 +680,7 @@ class FanController: ObservableObject {
         let targetMoved = targetsReadBack && targetsDiffer(monitor.fanTargets)
         guard modeLost || targetMoved,
               isControlEnabled, !appliedTargets.isEmpty, lastFailure == nil,
-              !isWritingTargets, pendingTargets == nil, !isHandingBack, !helperGate.isClosed
+              !isWritingTargets, pendingTargets == nil, !isHandingBack, !sleptSinceReapply, !helperGate.isClosed
         else { return }
         if let lastRetake, Date().timeIntervalSince(lastRetake) < Self.retakeInterval {
             scheduleRetakeCheck(after: Self.retakeInterval - Date().timeIntervalSince(lastRetake))
@@ -837,11 +816,17 @@ class FanController: ObservableObject {
 
     func startAutoControl() {
         stopAutoControl()
-        guard !helperGate.isClosed else { return }
+        guard mode == .automatic, !sleptSinceReapply, !helperGate.isClosed else { return }
+        let generation = autoControlGeneration
 
         DispatchQueue.main.async { [weak self] in
-            guard let self = self, !self.helperGate.isClosed else { return }
+            guard let self,
+                  self.autoControlGeneration == generation,
+                  self.mode == .automatic,
+                  !self.sleptSinceReapply,
+                  !self.helperGate.isClosed else { return }
             self.updateAutoControl()
+            self.autoControlTimer?.invalidate()
             self.autoControlTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
                 // Without the helper's permission each new target would ask
                 // for an administrator password. Auto waits for the person to
@@ -854,6 +839,7 @@ class FanController: ObservableObject {
     }
 
     func stopAutoControl() {
+        autoControlGeneration &+= 1
         autoControlTimer?.invalidate()
         autoControlTimer = nil
     }
@@ -904,12 +890,6 @@ class FanController: ObservableObject {
             targets.append(max(mn, min(speed, cap)))
         }
         applyFanTargets(targets, onlyIfChanged: onlyIfChanged)
-
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            let parts = targets.enumerated().map { "F\($0.offset): \($0.element)" }.joined(separator: ", ")
-            self.statusMessage = "Auto — \(parts) (response \(String(format: "%.1f", self.autoAggressiveness)))"
-        }
     }
 
     /// The settings' format. 1 is FanMac 1.0's; the previews saved none.
@@ -972,6 +952,7 @@ class FanController: ObservableObject {
     /// in the modal-panel run loop mode, and while a quit started inside a
     /// main-queue block is waiting, later main-queue blocks don't run.
     func handBackForQuit(timeout: TimeInterval = 5, completion: @escaping () -> Void) {
+        cancelWakeReapply()
         stopAutoControl()
         pendingTargets = nil
         helperGate.close()
@@ -1019,26 +1000,46 @@ class FanController: ObservableObject {
         defaults.set(autoAggressiveness, forKey: "autoAggressiveness")
     }
 
-    func setAutoThreshold(_ threshold: Double) {
-        autoThreshold = max(40, min(90, threshold))
-        saveSettings()
-        if mode == .automatic {
+    /// Applies Auto curve fields and switches to Auto in one step, so fans
+    /// never spin to the previous curve before the new settings take effect.
+    func applyAutoSettings(threshold: Double? = nil, maxSpeed: Int? = nil, response: Double? = nil) {
+        guard !hasNoFans else { return }
+        if let threshold, threshold.isFinite {
+            autoThreshold = max(40, min(90, threshold))
+        }
+        if let maxSpeed {
+            autoMaxSpeed = clampUnified(maxSpeed)
+        }
+        if let response, response.isFinite {
+            autoAggressiveness = max(0.0, min(3.0, response))
+        }
+        if mode != .automatic {
+            setMode(.automatic)
+        } else {
+            saveSettings()
             autoSpeeds.reset()
             updateAutoControl()
         }
+    }
+
+    func setAutoThreshold(_ threshold: Double) {
+        guard threshold.isFinite else { return }
+        autoThreshold = max(40, min(90, threshold))
+        didChangeAutoCurve()
     }
 
     func setAutoMaxSpeed(_ speed: Int) {
         autoMaxSpeed = clampUnified(speed)
-        saveSettings()
-        if mode == .automatic {
-            autoSpeeds.reset()
-            updateAutoControl()
-        }
+        didChangeAutoCurve()
     }
 
     func setAutoAggressiveness(_ value: Double) {
+        guard value.isFinite else { return }
         autoAggressiveness = max(0.0, min(3.0, value))
+        didChangeAutoCurve()
+    }
+
+    private func didChangeAutoCurve() {
         saveSettings()
         if mode == .automatic {
             autoSpeeds.reset()

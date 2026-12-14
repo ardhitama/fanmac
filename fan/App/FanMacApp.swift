@@ -153,11 +153,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Provide a factory, not a live view. The popover builds its content on
         // open and releases it on close (see StatusBarManager), so the dashboard
         // gauges and glass panels never render while the popover is hidden.
-        statusBarManager.popoverContentProvider = { [weak viewModel, weak statusBarManager] editingWidgets in
-            guard let viewModel, let statusBarManager else { return NSViewController() }
+        statusBarManager.popoverContentProvider = { [weak viewModel] editingWidgets in
+            guard let viewModel else { return NSViewController() }
             let controller = WholePointHostingController(
-                rootView: PopoverView(viewModel: viewModel, statusBarManager: statusBarManager,
-                                      editingWidgets: editingWidgets)
+                rootView: PopoverView(viewModel: viewModel, editingWidgets: editingWidgets)
             )
             // The popover takes the view's ideal size, so it fits its cards and
             // resizes as they change instead of leaving an empty band.

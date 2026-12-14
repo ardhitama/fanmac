@@ -96,4 +96,29 @@ final class ControlServerTests: XCTestCase {
         let reply = try XCTUnwrap(FanMacControl.readMessage(from: ends[1]))
         XCTAssertEqual(try JSONDecoder().decode(FanMacControl.Response.self, from: reply).error, "answered")
     }
+
+    /// Selecting a specific fan before SMC has detected any fans must return a
+    /// sensible message rather than "Choose one from 1 to 0."
+    func testSelectingAFanBeforeDetectionReturnsClearError() {
+        let monitor = SystemMonitor()
+        monitor.numberOfFans = 0
+        monitor.hasNoFans = false
+        let viewModel = FanControlViewModel(systemMonitor: monitor)
+        let server = ControlServer(viewModel: viewModel)
+        let savedInstalled = PermissionsManager.shared.isHelperInstalled
+        let savedOutdated = PermissionsManager.shared.isHelperOutdated
+        defer {
+            PermissionsManager.shared.isHelperInstalled = savedInstalled
+            PermissionsManager.shared.isHelperOutdated = savedOutdated
+        }
+        PermissionsManager.shared.isHelperInstalled = true
+        PermissionsManager.shared.isHelperOutdated = false
+
+        var req = FanMacControl.Request(.setManualSpeed)
+        req.fan = 0
+        req.rpm = 3000
+        let response = server.respond(to: req)
+        XCTAssertNotNil(response.error)
+        XCTAssertFalse(response.error?.contains("1 to 0") == true, "got nonsensical range: \(response.error ?? "")")
+    }
 }

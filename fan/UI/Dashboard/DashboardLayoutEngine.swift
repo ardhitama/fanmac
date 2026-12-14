@@ -48,11 +48,17 @@ enum DashboardLayoutEngine {
     ) -> DropSlotID? {
         guard !slotFrames.isEmpty else { return nil }
 
+        // Index row widget counts once: avoids O(rows) linear scans per slot.
+        var rowWidgetCounts: [UUID: Int] = Dictionary(minimumCapacity: layout.rows.count)
+        for row in layout.rows {
+            rowWidgetCounts[row.id] = row.widgets.count
+        }
+
         var best: (DropSlotID, CGFloat)?
 
         for (slot, frame) in slotFrames {
-            guard layout.rows.contains(where: { $0.id == slot.rowID }) else { continue }
-            if slotWouldDuplicate(slot, layout: layout, excluding: excludingWidgetID) { continue }
+            guard let widgetCount = rowWidgetCounts[slot.rowID],
+                  slot.index >= 0, slot.index <= widgetCount else { continue }
 
             let expanded = frame.insetBy(dx: -10, dy: -8)
             let distance = expanded.contains(point) ? 0 : distanceFrom(point, to: expanded)
@@ -110,16 +116,6 @@ enum DashboardLayoutEngine {
     }
 
     // MARK: - Private
-
-    private static func slotWouldDuplicate(
-        _ slot: DropSlotID,
-        layout: DashboardLayout,
-        excluding widgetID: UUID
-    ) -> Bool {
-        guard let row = layout.rows.first(where: { $0.id == slot.rowID }) else { return true }
-        let countWithoutDragged = row.widgets.filter { $0.id != widgetID }.count
-        return slot.index > countWithoutDragged
-    }
 
     private static func distanceFrom(_ point: CGPoint, to rect: CGRect) -> CGFloat {
         let dx = max(rect.minX - point.x, 0, point.x - rect.maxX)

@@ -160,6 +160,9 @@ final class WatchSession {
         guard let status, selection < settings.count else { return }
         let setting = settings[selection]
         let range = range(of: setting, in: status)
+        if case .manualAll = setting, range.upperBound <= 0 { return }
+        if case .manualFan = setting, range.upperBound <= 0 { return }
+        if case .maxSpeed = setting, range.upperBound <= 0 { return }
         var next = value(of: setting, in: status) + direction * setting.step
         next = min(range.upperBound, max(range.lowerBound, next))
         if setting == .response { next = (next * 10).rounded() / 10 }

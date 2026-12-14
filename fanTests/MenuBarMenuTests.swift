@@ -48,4 +48,33 @@ final class MenuBarMenuTests: XCTestCase {
         canEdit = false
         XCTAssertTrue(manager.contextMenu().items.filter { !$0.isSeparatorItem }.dropFirst().allSatisfy(\.isEnabled))
     }
+
+    /// Re-clicking the status bar item while its transient popover is open
+    /// must close the popover and keep it closed, rather than closing on
+    /// mouse-down and reopening on mouse-up.
+    func testReclickingOpenStatusBarClosesPopoverInsteadOfReopening() {
+        var gate = StatusBarPopoverGate()
+        // Transient dismissal must NOT preemptively close on a status-button mouse-down.
+        XCTAssertFalse(gate.shouldAllowTransientClose(isMouseDownOnStatusButton: true))
+        XCTAssertTrue(gate.shouldAllowTransientClose(isMouseDownOnStatusButton: false))
+
+        // Normal path: popover stays shown on mouse-down, mouse-up closes it.
+        XCTAssertEqual(
+            gate.actionForButtonClick(isPopoverShown: true, isSecondaryClick: false, eventNumber: 42),
+            .closePopover
+        )
+
+        // Forced-dismiss fallback: even if macOS dismissed on mouse-down (event 43),
+        // the matching mouse-up (event 43) must NOT reopen it.
+        gate.recordDidClose(isMouseDownOnStatusButton: true, eventNumber: 43)
+        XCTAssertEqual(
+            gate.actionForButtonClick(isPopoverShown: false, isSecondaryClick: false, eventNumber: 43),
+            .ignoreAlreadyDismissed
+        )
+        // A fast subsequent click (event 44) immediately reopens the popover.
+        XCTAssertEqual(
+            gate.actionForButtonClick(isPopoverShown: false, isSecondaryClick: false, eventNumber: 44),
+            .showPopover
+        )
+    }
 }

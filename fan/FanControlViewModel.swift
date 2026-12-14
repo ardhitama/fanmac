@@ -45,8 +45,6 @@ class FanControlViewModel: ObservableObject {
     @Published var isMonitoring = false
     @Published var hasAccess = false
     @Published var lastError: String?
-    @Published var statusMessage: String = ""
-    @Published var lastWriteSuccess = false
     /// True while FanMac holds the fans; false while macOS controls them.
     @Published var isControlEnabled = false
     /// Per-fan targets FanMac last applied; empty while macOS controls the fans.
@@ -74,10 +72,12 @@ class FanControlViewModel: ObservableObject {
         self.fanController = FanController(systemMonitor: systemMonitor, helperRunner: helperRunner)
         
         // Load settings from UserDefaults
-        self.statusBarDisplayMode = UserDefaults.standard.string(forKey: "statusBarDisplayMode") ?? "temperature"
-        self.enableNotifications = UserDefaults.standard.object(forKey: "enableNotifications") as? Bool ?? true
-        self.highTempAlert = UserDefaults.standard.double(forKey: "highTempAlert") > 0 ? UserDefaults.standard.double(forKey: "highTempAlert") : 85.0
-        self.autoSwitchMode = UserDefaults.standard.object(forKey: "autoSwitchMode") as? Bool ?? false
+        let defaults = UserDefaults.standard
+        self.statusBarDisplayMode = defaults.string(forKey: "statusBarDisplayMode") ?? "temperature"
+        self.enableNotifications = defaults.object(forKey: "enableNotifications") as? Bool ?? true
+        let savedAlert = defaults.double(forKey: "highTempAlert")
+        self.highTempAlert = (savedAlert.isFinite && savedAlert > 0) ? min(95, max(70, savedAlert)) : 85.0
+        self.autoSwitchMode = defaults.object(forKey: "autoSwitchMode") as? Bool ?? false
         
         setupBindings()
         setupSettingsObservers()
@@ -85,31 +85,21 @@ class FanControlViewModel: ObservableObject {
     }
     
     private func setupSettingsObservers() {
-        // Alert once when the CPU crosses the threshold, not on every reading, and
-        // again only after it has cooled 5 °C below it.
+        // Alert once when the CPU crosses the threshold, and auto-switch when configured.
         $cpuTemperature
             .sink { [weak self] temp in
-                guard let self = self, let cpuTemp = temp else { return }
+                guard let self, let cpuTemp = temp, cpuTemp.isFinite else { return }
                 if cpuTemp > self.highTempAlert {
                     if self.enableNotifications && !self.highTempAlertShown {
                         self.highTempAlertShown = true
                         self.showHighTempNotification(cpuTemp)
                     }
-                } else if cpuTemp < self.highTempAlert - 5 {
-                    self.highTempAlertShown = false
-                }
-            }
-            .store(in: &cancellables)
-
-        // Observe auto switch mode for automatic mode activation
-        $cpuTemperature
-            .sink { [weak self] temp in
-                guard let self = self else { return }
-                if self.autoSwitchMode, let cpuTemp = temp, cpuTemp > self.highTempAlert {
-                    if self.controlMode != .automatic {
+                    if self.autoSwitchMode && self.fanController.mode != .automatic {
                         print("Auto-switching to automatic mode due to high temperature: \(cpuTemp)°C")
                         self.setControlMode(.automatic)
                     }
+                } else if cpuTemp < self.highTempAlert - 5 {
+                    self.highTempAlertShown = false
                 }
             }
             .store(in: &cancellables)
@@ -128,8 +118,10 @@ class FanControlViewModel: ObservableObject {
     }
 
     func setHighTempAlert(_ celsius: Double) {
-        highTempAlert = celsius
-        UserDefaults.standard.set(celsius, forKey: "highTempAlert")
+        guard celsius.isFinite else { return }
+        let clamped = min(95, max(70, celsius))
+        highTempAlert = clamped
+        UserDefaults.standard.set(clamped, forKey: "highTempAlert")
     }
 
     func setAutoSwitchMode(_ enabled: Bool) {
@@ -152,7 +144,7 @@ class FanControlViewModel: ObservableObject {
     /// been deprecated since macOS 11.)
     private func showHighTempNotification(_ temperature: Double) {
         // Notification Center serves only apps; the test runner isn't one.
-        guard Bundle.main.bundleURL.pathExtension == "app" else { return }
+        guard Bundle.main.bundleURL.pathExtension == "app", temperature.isFinite else { return }
         let content = UNMutableNotificationContent()
         content.title = "The CPU is hot"
         content.body = "It’s at \(Int(temperature.rounded())) °C, above your alert temperature of \(Int(highTempAlert)) °C."
@@ -172,106 +164,41 @@ class FanControlViewModel: ObservableObject {
     }
     
     private func setupBindings() {
+        let main = DispatchQueue.main
         // System monitor bindings
-        systemMonitor.$cpuTemperature
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$cpuTemperature)
-        
-        systemMonitor.$gpuTemperature
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$gpuTemperature)
-        
-        systemMonitor.$fanSpeeds
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$fanSpeeds)
-        
-        systemMonitor.$fanMinSpeeds
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$fanMinSpeeds)
-        
-        systemMonitor.$fanMaxSpeeds
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$fanMaxSpeeds)
-        
-        systemMonitor.$numberOfFans
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$numberOfFans)
+        systemMonitor.$cpuTemperature.receive(on: main).assign(to: &$cpuTemperature)
+        systemMonitor.$gpuTemperature.receive(on: main).assign(to: &$gpuTemperature)
+        systemMonitor.$fanSpeeds.receive(on: main).assign(to: &$fanSpeeds)
+        systemMonitor.$fanMinSpeeds.receive(on: main).assign(to: &$fanMinSpeeds)
+        systemMonitor.$fanMaxSpeeds.receive(on: main).assign(to: &$fanMaxSpeeds)
+        systemMonitor.$numberOfFans.receive(on: main).assign(to: &$numberOfFans)
+        systemMonitor.$hasNoFans.receive(on: main).assign(to: &$hasNoFans)
+        systemMonitor.$isMonitoring.receive(on: main).assign(to: &$isMonitoring)
+        systemMonitor.$hasAccess.receive(on: main).assign(to: &$hasAccess)
+        systemMonitor.$lastError.receive(on: main).assign(to: &$lastError)
 
-        systemMonitor.$hasNoFans
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$hasNoFans)
-        
-        systemMonitor.$isMonitoring
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$isMonitoring)
-        
-        systemMonitor.$hasAccess
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$hasAccess)
-        
-        systemMonitor.$lastError
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$lastError)
-        
         // Fan controller bindings
-        fanController.$mode
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$controlMode)
-        
-        fanController.$manualSpeed
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$manualSpeed)
-
-        fanController.$perFanManualControl
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$perFanManualControl)
-
-        fanController.$manualSpeeds
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$manualSpeeds)
-        
-        fanController.$autoThreshold
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$autoThreshold)
-        
-        fanController.$autoMaxSpeed
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$autoMaxSpeed)
-        
-        fanController.$autoAggressiveness
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$autoAggressiveness)
-        
-        fanController.$statusMessage
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$statusMessage)
-        
-        fanController.$lastWriteSuccess
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$lastWriteSuccess)
-
-        fanController.$isControlEnabled
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$isControlEnabled)
-
-        fanController.$appliedTargets
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$appliedTargets)
-
-        fanController.$lastFailure
-            .receive(on: DispatchQueue.main)
-            .assign(to: &$lastFailure)
+        fanController.$mode.receive(on: main).assign(to: &$controlMode)
+        fanController.$manualSpeed.receive(on: main).assign(to: &$manualSpeed)
+        fanController.$perFanManualControl.receive(on: main).assign(to: &$perFanManualControl)
+        fanController.$manualSpeeds.receive(on: main).assign(to: &$manualSpeeds)
+        fanController.$autoThreshold.receive(on: main).assign(to: &$autoThreshold)
+        fanController.$autoMaxSpeed.receive(on: main).assign(to: &$autoMaxSpeed)
+        fanController.$autoAggressiveness.receive(on: main).assign(to: &$autoAggressiveness)
+        fanController.$isControlEnabled.receive(on: main).assign(to: &$isControlEnabled)
+        fanController.$appliedTargets.receive(on: main).assign(to: &$appliedTargets)
+        fanController.$lastFailure.receive(on: main).assign(to: &$lastFailure)
 
         // Average reported RPM across detected fans (display / menu bar).
         Publishers.CombineLatest($fanSpeeds, $numberOfFans)
-            .receive(on: DispatchQueue.main)
+            .receive(on: main)
             .sink { [weak self] speeds, n in
-                guard let self = self else { return }
+                guard let self else { return }
                 guard !speeds.isEmpty, n > 0 else {
                     self.currentFanSpeed = 0
                     return
                 }
-                let slice = min(speeds.count, Int(n))
+                let slice = min(speeds.count, n)
                 let sum = speeds.prefix(slice).reduce(0, +)
                 self.currentFanSpeed = Int(round(Double(sum) / Double(slice)))
             }
@@ -281,58 +208,38 @@ class FanControlViewModel: ObservableObject {
     // MARK: - Monitoring Control
     
     private func setupSleepWakeNotifications() {
-        // Register for sleep notification
-        NSWorkspace.shared.notificationCenter.addObserver(
-            self,
-            selector: #selector(systemWillSleep),
-            name: NSWorkspace.willSleepNotification,
-            object: nil
-        )
-        
-        // Register for wake notification
-        NSWorkspace.shared.notificationCenter.addObserver(
-            self,
-            selector: #selector(systemDidWake),
-            name: NSWorkspace.didWakeNotification,
-            object: nil
-        )
-        
-        // A display sleep or screen lock leaves the fans alone: the Mac is
-        // still awake, and a Manual speed should hold with the screen off.
+        // Combine subscriptions auto-unsubscribe on deinit, avoiding leaked observers.
+        // A display sleep or screen lock leaves the fans alone: only the Mac's own
+        // sleep hands them back.
+        let workspace = NSWorkspace.shared.notificationCenter
+        workspace.publisher(for: NSWorkspace.willSleepNotification)
+            .sink { [weak self] _ in
+                print("FanControl: System going to sleep - restoring system control")
+                self?.fanController.handBackForSleep()
+            }
+            .store(in: &cancellables)
 
-        // Register for screen wake notification
-        NSWorkspace.shared.notificationCenter.addObserver(
-            self,
-            selector: #selector(systemDidWake),
-            name: NSWorkspace.screensDidWakeNotification,
-            object: nil
-        )
-        
-        // Register for session unlock notification (user logged back in)
-        DistributedNotificationCenter.default().addObserver(
-            self,
-            selector: #selector(systemDidWake),
-            name: NSNotification.Name("com.apple.screenIsUnlocked"),
-            object: nil
-        )
-        
-        // Also register for session active notification
-        NSWorkspace.shared.notificationCenter.addObserver(
-            self,
-            selector: #selector(systemDidWake),
-            name: NSWorkspace.sessionDidBecomeActiveNotification,
-            object: nil
-        )
-    }
-    
-    @objc private func systemWillSleep() {
-        print("FanControl: System going to sleep - restoring system control")
-        fanController.handBackForSleep()
-    }
-    
-    @objc private func systemDidWake() {
-        print("FanControl: System woke up - reapplying user settings")
-        fanController.reapplyAfterWake()
+        let wakeNotifications: [Notification.Name] = [
+            NSWorkspace.didWakeNotification,
+            NSWorkspace.screensDidWakeNotification,
+            NSWorkspace.sessionDidBecomeActiveNotification,
+        ]
+        for name in wakeNotifications {
+            workspace.publisher(for: name)
+                .sink { [weak self] _ in
+                    print("FanControl: System woke up - reapplying user settings")
+                    self?.fanController.reapplyAfterWake()
+                }
+                .store(in: &cancellables)
+        }
+
+        DistributedNotificationCenter.default()
+            .publisher(for: NSNotification.Name("com.apple.screenIsUnlocked"))
+            .sink { [weak self] _ in
+                print("FanControl: System woke up - reapplying user settings")
+                self?.fanController.reapplyAfterWake()
+            }
+            .store(in: &cancellables)
     }
     
     // MARK: - Monitoring Control
@@ -361,14 +268,12 @@ class FanControlViewModel: ObservableObject {
 
     /// Lower bound for unified sliders when SMC minima are known.
     var effectiveUnifiedMinRPM: Int {
-        guard !fanMinSpeeds.isEmpty else { return FanRPMBounds.fallbackMinWhenSMCUnreadable }
-        return fanMinSpeeds.min() ?? FanRPMBounds.fallbackMinWhenSMCUnreadable
+        fanMinSpeeds.min() ?? FanRPMBounds.fallbackMinWhenSMCUnreadable
     }
 
     /// Upper bound for unified sliders when SMC maxima are known.
     var effectiveUnifiedMaxRPM: Int {
-        guard !fanMaxSpeeds.isEmpty else { return FanRPMBounds.fallbackMaxWhenSMCUnreadable }
-        return fanMaxSpeeds.max() ?? FanRPMBounds.fallbackMaxWhenSMCUnreadable
+        fanMaxSpeeds.max() ?? FanRPMBounds.fallbackMaxWhenSMCUnreadable
     }
 
     func minRPM(atFan index: Int) -> Int {
@@ -383,24 +288,12 @@ class FanControlViewModel: ObservableObject {
 
     /// Mean fan utilization in \([0,100]\) using each fan's SMC min/max span.
     var averageFanLoadPercent: Int {
-        guard !fanSpeeds.isEmpty else {
-            let ref = fanMaxSpeeds.max() ?? FanRPMBounds.fallbackMaxWhenSMCUnreadable
-            guard ref > 0 else { return 0 }
-            return min(100, max(0, Int(round(Double(currentFanSpeed) / Double(ref) * 100))))
-        }
-        var sum = 0.0
-        var count = 0
-        for i in 0..<fanSpeeds.count {
-            let mn = i < fanMinSpeeds.count ? fanMinSpeeds[i] : FanRPMBounds.fallbackMinWhenSMCUnreadable
-            guard i < fanMaxSpeeds.count else { continue }
-            let mx = fanMaxSpeeds[i]
-            guard mx > mn else { continue }
-            let p = Double(fanSpeeds[i] - mn) / Double(mx - mn)
-            sum += min(1.0, max(0.0, p))
-            count += 1
-        }
-        guard count > 0 else { return 0 }
-        return Int(min(100, max(0, round(sum / Double(count) * 100))))
+        FanRPMBounds.averageLoadPercent(
+            speeds: fanSpeeds,
+            minSpeeds: fanMinSpeeds,
+            maxSpeeds: fanMaxSpeeds,
+            fallbackCurrentSpeed: currentFanSpeed
+        )
     }
     
     func setControlMode(_ mode: ControlMode) {

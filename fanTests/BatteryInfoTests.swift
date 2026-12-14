@@ -83,4 +83,25 @@ final class BatteryInfoTests: XCTestCase {
         manager.refreshDisplay()
         XCTAssertNotNil(battery.batteryInfo.voltage, "still the reading from before")
     }
+
+    /// Newer macOS versions place DesignCapacity and NominalChargeCapacity
+    /// inside AppleSmartBattery's nested BatteryData dictionary.
+    func testDetailedPropertiesReadNestedBatteryData() {
+        var info = BatteryInfo()
+        BatteryMonitor.applyDetailedProperties([
+            "CycleCount": 64,
+            "Voltage": 12481,
+            "BatteryInstalled": true,
+            "BatteryData": [
+                "DesignCapacity": 6249,
+                "NominalChargeCapacity": 6183,
+                "AppleRawCurrentCapacity": 4749,
+            ],
+        ], to: &info)
+        XCTAssertEqual(info.designCapacity, 6249)
+        XCTAssertEqual(info.maxCapacity, 6183)
+        XCTAssertEqual(info.currentCapacity, 4749)
+        XCTAssertEqual(info.health, 98)
+        XCTAssertEqual(info.condition, "Normal")
+    }
 }
