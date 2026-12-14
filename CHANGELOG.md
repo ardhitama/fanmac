@@ -2,6 +2,12 @@
 
 All notable changes to FanMac will be documented in this file.
 
+## [1.0.6] - 2026-12-14
+
+### Fixes
+- **Right-click menu toggle**: right-clicking (or Control-clicking) the menu bar icon while its context menu is open now closes the menu cleanly instead of staying open or immediately reopening via AppKit's right-click pass-through.
+- **Zero Swift 6 concurrency warnings**: removed the `NSEvent` non-`Sendable` warning from the local event monitor in `MenuBarPopover`.
+
 ## [1.0.5] - 2026-12-14
 
 ### Fixes

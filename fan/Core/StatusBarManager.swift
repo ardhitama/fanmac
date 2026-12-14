@@ -15,6 +15,8 @@ import Combine
 class StatusBarManager: ObservableObject {
     private var statusItem: NSStatusItem?
     private var menuBarPopover: MenuBarPopover?
+    private var menuToggleGate = StatusBarPopoverGate()
+    private var activeMenuTracker: StatusBarMenuTracker?
     private var refreshTimer: Timer?
     /// Builds the popover's SwiftUI content on demand, editing its widgets
     /// when asked. Kept as a factory (not a retained view) so the heavy
@@ -244,13 +246,14 @@ class StatusBarManager: ObservableObject {
 
     @objc private func statusBarButtonClicked(_ sender: NSButton) {
         let event = NSApp.currentEvent
+        let eventNumber = MenuBarPopover.mouseEventNumber(from: event)
         let isSecondary = event?.type == .rightMouseDown
             || event?.type == .rightMouseUp
             || event?.modifierFlags.contains(.control) == true
         if isSecondary {
-            showMenu()
+            showMenu(eventNumber: eventNumber)
         } else {
-            togglePopover(eventNumber: MenuBarPopover.mouseEventNumber(from: event))
+            togglePopover(eventNumber: eventNumber)
         }
     }
 
@@ -275,14 +278,58 @@ class StatusBarManager: ObservableObject {
         return menu
     }
 
-    private func showMenu() {
+    private func showMenu(eventNumber: Int? = nil) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard menuToggleGate.actionForButtonClick(
+            isPopoverShown: false,
+            isSecondaryClick: false,
+            eventNumber: eventNumber,
+            timestamp: now
+        ) != .ignoreAlreadyDismissed else {
+            return
+        }
         menuBarPopover?.closeImmediately()
         // Shown as the item's own menu, so the menu bar places it and shows
         // the item pressed, as it does every other item's.
         guard let statusItem else { return }
-        statusItem.menu = contextMenu()
+        let menu = contextMenu()
+        var dismissedByTracker = false
+        let tracker = StatusBarMenuTracker(
+            openingEventNumber: eventNumber,
+            isPointOnAnchor: { [weak self] point in
+                self?.menuBarPopover?.isPointInAnchorColumn(point) == true
+            },
+            onDismissedOnAnchor: { [weak self] dismissEventNumber in
+                dismissedByTracker = true
+                self?.menuToggleGate.recordDidClose(
+                    isMouseDownOnStatusButton: true,
+                    eventNumber: dismissEventNumber,
+                    timestamp: ProcessInfo.processInfo.systemUptime
+                )
+            }
+        )
+        menu.delegate = tracker
+        activeMenuTracker = tracker
+        statusItem.menu = menu
         statusItem.button?.performClick(nil)
         statusItem.menu = nil
+        tracker.stop()
+        activeMenuTracker = nil
+
+        // If NSMenu itself closed while the pointer was on the status bar icon
+        // (e.g. a second right-click that NSMenu dismissed and re-delivered),
+        // suppress that exact click from immediately reopening the menu.
+        if !dismissedByTracker, menuBarPopover?.isPointInAnchorColumn(NSEvent.mouseLocation) == true {
+            let closeEvent = NSApp.currentEvent
+            let closeEventNumber = MenuBarPopover.mouseEventNumber(from: closeEvent)
+            if closeEventNumber == nil || closeEventNumber != eventNumber {
+                menuToggleGate.recordDidClose(
+                    isMouseDownOnStatusButton: true,
+                    eventNumber: closeEventNumber,
+                    timestamp: ProcessInfo.processInfo.systemUptime
+                )
+            }
+        }
     }
 
     @objc private func contextMenuEditWidgets() {
@@ -561,9 +608,10 @@ final class MenuBarPopover: NSObject, NSPopoverDelegate {
         localEvents = NSEvent.addLocalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .leftMouseUp, .keyDown]
         ) { [weak self] event in
-            MainActor.assumeIsolated {
-                self?.handleLocalEvent(event) ?? event
+            let shouldConsume = MainActor.assumeIsolated {
+                self?.handleLocalEvent(event) == nil
             }
+            return shouldConsume ? nil : event
         }
         resignActiveObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didResignActiveNotification,
@@ -599,6 +647,61 @@ final class MenuBarPopover: NSObject, NSPopoverDelegate {
         if let outsidePresses { NSEvent.removeMonitor(outsidePresses) }
         if let localEvents { NSEvent.removeMonitor(localEvents) }
         if let resignActiveObserver { NotificationCenter.default.removeObserver(resignActiveObserver) }
+    }
+}
+
+/// Closes the status bar context menu on a second right-click on the status
+/// item so right-clicking behaves as a toggle rather than staying open or
+/// immediately reopening via AppKit's menu-dismiss right-click pass-through.
+@MainActor
+private final class StatusBarMenuTracker: NSObject, NSMenuDelegate {
+    private let openingEventNumber: Int?
+    private let isPointOnAnchor: (NSPoint) -> Bool
+    private let onDismissedOnAnchor: (Int?) -> Void
+    private var monitor: Any?
+
+    init(
+        openingEventNumber: Int?,
+        isPointOnAnchor: @escaping (NSPoint) -> Bool,
+        onDismissedOnAnchor: @escaping (Int?) -> Void
+    ) {
+        self.openingEventNumber = openingEventNumber
+        self.isPointOnAnchor = isPointOnAnchor
+        self.onDismissedOnAnchor = onDismissedOnAnchor
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        stop()
+        let mask: NSEvent.EventTypeMask = [.rightMouseDown, .leftMouseDown]
+        monitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self, weak menu] event in
+            MainActor.assumeIsolated {
+                guard let self, let menu else { return }
+                let isSecondary = event.type == .rightMouseDown || event.modifierFlags.contains(.control)
+                guard isSecondary else { return }
+                let evNum = MenuBarPopover.mouseEventNumber(from: event)
+                if let opening = self.openingEventNumber, let evNum, evNum == opening {
+                    return
+                }
+                guard self.isPointOnAnchor(event.locationInWindow) || self.isPointOnAnchor(NSEvent.mouseLocation) else {
+                    return
+                }
+                self.onDismissedOnAnchor(evNum)
+                menu.cancelTracking()
+            }
+        }
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        stop()
+    }
+
+    func stop() {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
+    }
+
+    deinit {
+        if let monitor { NSEvent.removeMonitor(monitor) }
     }
 }
 

@@ -342,4 +342,38 @@ final class MenuBarMenuTests: XCTestCase {
         XCTAssertTrue(popover.toggle(eventNumber: 58, makeContent))
         XCTAssertTrue(popover.isShown)
     }
+
+    /// Re-delivered secondary clicks after right-clicking the status icon to
+    /// close its context menu must be suppressed so right-click toggles cleanly.
+    func testRightClickMenuGateSuppressesRedeliveredDismissClick() {
+        var gate = StatusBarPopoverGate()
+        // First right-click opens the menu.
+        XCTAssertEqual(
+            gate.actionForButtonClick(isPopoverShown: false, isSecondaryClick: false, eventNumber: 10, timestamp: 100.0),
+            .showPopover
+        )
+        // Second right-click (event 11) dismisses the open menu on the anchor;
+        // if AppKit re-delivers event 11, it must not reopen the menu.
+        gate.recordDidClose(isMouseDownOnStatusButton: true, eventNumber: 11, timestamp: 101.0)
+        XCTAssertEqual(
+            gate.actionForButtonClick(isPopoverShown: false, isSecondaryClick: false, eventNumber: 11, timestamp: 101.01),
+            .ignoreAlreadyDismissed
+        )
+        // Third right-click (event 12) opens the menu again immediately.
+        XCTAssertEqual(
+            gate.actionForButtonClick(isPopoverShown: false, isSecondaryClick: false, eventNumber: 12, timestamp: 101.1),
+            .showPopover
+        )
+        // Even without an eventNumber on close, an immediate re-delivery within
+        // the fallback window is suppressed, while a later click reopens.
+        gate.recordDidClose(isMouseDownOnStatusButton: true, eventNumber: nil, timestamp: 102.0)
+        XCTAssertEqual(
+            gate.actionForButtonClick(isPopoverShown: false, isSecondaryClick: false, eventNumber: 13, timestamp: 102.05),
+            .ignoreAlreadyDismissed
+        )
+        XCTAssertEqual(
+            gate.actionForButtonClick(isPopoverShown: false, isSecondaryClick: false, eventNumber: 14, timestamp: 102.5),
+            .showPopover
+        )
+    }
 }
