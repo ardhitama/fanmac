@@ -2,6 +2,12 @@
 
 All notable changes to FanMac will be documented in this file.
 
+## [1.0.4] - 2026-12-14
+
+### Fixes
+- **Menu bar re-click while FanMac is active**: blocks `.transient` dismissal even when macOS deactivates the popover with a non-mouse `NSApp.currentEvent` (such as `.appKitDefined`) while the pointer is pressed in the status item's column, with a bounded fallback window if macOS still force-closes on mouse-down.
+- **Guard `NSEvent.eventNumber` to mouse events only**: prevents an AppKit `NSInternalInconsistencyException` if the status item is triggered with a non-mouse current event (such as keyboard or VoiceOver activation).
+
 ## [1.0.3] - 2026-12-14
 
 ### Fixes

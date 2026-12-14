@@ -186,4 +186,134 @@ final class MenuBarMenuTests: XCTestCase {
         dispatchEvents(for: 0.25)
         XCTAssertFalse(popover.isShown, "a click in another of FanMac's windows closes it")
     }
+
+    /// Guarding `eventNumber` to mouse events prevents an ObjC
+    /// `NSInternalInconsistencyException` on macOS when the status button is
+    /// activated with a non-mouse current event (e.g. keyboard or `.appKitDefined`).
+    func testMouseEventNumberSafelyHandlesNonMouseEvents() throws {
+        let mouseDown = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 1,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 99,
+            clickCount: 1,
+            pressure: 1
+        ))
+        XCTAssertEqual(MenuBarPopover.mouseEventNumber(from: mouseDown), 99)
+
+        let keyDown = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 1,
+            windowNumber: 0,
+            context: nil,
+            characters: " ",
+            charactersIgnoringModifiers: " ",
+            isARepeat: false,
+            keyCode: 49
+        ))
+        XCTAssertNil(MenuBarPopover.mouseEventNumber(from: keyDown))
+
+        let kitDefined = try XCTUnwrap(NSEvent.otherEvent(
+            with: .appKitDefined,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 1,
+            windowNumber: 0,
+            context: nil,
+            subtype: 4,
+            data1: 0,
+            data2: 0
+        ))
+        XCTAssertNil(MenuBarPopover.mouseEventNumber(from: kitDefined))
+        XCTAssertNil(MenuBarPopover.mouseEventNumber(from: nil))
+    }
+
+    /// When FanMac is active, clicking the status bar icon can trigger transient
+    /// dismissal via deactivation (where `NSApp.currentEvent` is not a mouse-down).
+    /// `popoverShouldClose` must still block dismissal while the mouse is physically
+    /// pressed in the anchor's column, and even if AppKit forces close without an
+    /// `eventNumber`, the matching button-up must not reopen the popover.
+    @MainActor
+    func testActiveAppDeactivationWhilePressingStatusButtonDoesNotReopen() {
+        _ = NSApplication.shared
+
+        let screen = NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let visible = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 863)
+        let barY = min(screen.maxY - 30, visible.maxY + 4)
+        let bar = NSWindow(
+            contentRect: NSRect(x: screen.midX, y: barY, width: 40, height: 24),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        bar.isReleasedWhenClosed = false
+        bar.orderFrontRegardless()
+        defer { bar.close() }
+
+        let item = NSButton(frame: bar.contentView!.bounds)
+        bar.contentView!.addSubview(item)
+        let onItem = bar.convertToScreen(item.convert(item.bounds, to: nil))
+
+        let popover = MenuBarPopover(anchor: item)
+        popover.popover.animates = false
+        defer { popover.closeImmediately() }
+
+        var fakeButtons = 0
+        var fakeLocation = NSPoint.zero
+        var fakeTime: TimeInterval = 100.0
+        popover.pressedMouseButtons = { fakeButtons }
+        popover.mouseLocation = { fakeLocation }
+        popover.now = { fakeTime }
+
+        func makeContent() -> NSViewController {
+            let vc = NSViewController()
+            vc.view = NSView(frame: NSRect(x: 0, y: 0, width: 200, height: 120))
+            return vc
+        }
+
+        XCTAssertTrue(popover.toggle(makeContent))
+        XCTAssertTrue(popover.isShown)
+
+        // Simulate deactivation dismissal while the mouse is pressed inside the status button column.
+        fakeButtons = 1
+        fakeLocation = NSPoint(x: onItem.midX, y: onItem.midY)
+        XCTAssertFalse(
+            popover.popoverShouldClose(popover.popover),
+            "transient close must be blocked while pressing the status item"
+        )
+
+        // Pressing elsewhere allows transient close.
+        fakeLocation = NSPoint(x: onItem.maxX + 50, y: onItem.midY)
+        XCTAssertTrue(popover.popoverShouldClose(popover.popover))
+
+        // No mouse button pressed (e.g. Escape / Cmd+Tab) allows transient close even if cursor hovers on icon.
+        fakeButtons = 0
+        fakeLocation = NSPoint(x: onItem.midX, y: onItem.midY)
+        XCTAssertTrue(popover.popoverShouldClose(popover.popover))
+
+        // Forced-dismiss fallback without an eventNumber (e.g. .appKitDefined while pressing anchor):
+        // the matching button-up shortly after must NOT reopen the popover.
+        fakeButtons = 1
+        fakeLocation = NSPoint(x: onItem.midX, y: onItem.midY)
+        popover.popover.close()
+        XCTAssertFalse(popover.isShown)
+
+        fakeButtons = 0
+        fakeTime = 100.08
+        XCTAssertFalse(
+            popover.toggle(eventNumber: 55, makeContent),
+            "matching mouse-up after forced deactivation close must not reopen"
+        )
+        XCTAssertFalse(popover.isShown)
+
+        // A subsequent click reopens cleanly.
+        fakeTime = 100.2
+        XCTAssertTrue(popover.toggle(eventNumber: 56, makeContent))
+        XCTAssertTrue(popover.isShown)
+    }
 }

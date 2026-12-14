@@ -245,7 +245,7 @@ class StatusBarManager: ObservableObject {
         if event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true {
             showMenu()
         } else {
-            togglePopover(eventNumber: event?.eventNumber)
+            togglePopover(eventNumber: MenuBarPopover.mouseEventNumber(from: event))
         }
     }
 
@@ -353,6 +353,25 @@ final class MenuBarPopover: NSObject, NSPopoverDelegate {
     private var isClosingProgrammatically = false
     /// Guards local transient dismissal when FanMac itself is active.
     private var gate = StatusBarPopoverGate()
+    /// Injectable mouse/clock providers for deterministic tests of active-app dismissal.
+    var pressedMouseButtons: () -> Int = { NSEvent.pressedMouseButtons }
+    var mouseLocation: () -> NSPoint = { NSEvent.mouseLocation }
+    var now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+
+    /// Reads `eventNumber` only for mouse events; AppKit throws
+    /// `NSInternalInconsistencyException` if accessed on non-mouse events
+    /// (such as `.appKitDefined` or `.keyDown`).
+    nonisolated static func mouseEventNumber(from event: NSEvent?) -> Int? {
+        guard let event else { return nil }
+        switch event.type {
+        case .leftMouseDown, .leftMouseUp,
+             .rightMouseDown, .rightMouseUp,
+             .otherMouseDown, .otherMouseUp:
+            return event.eventNumber
+        default:
+            return nil
+        }
+    }
 
     init(anchor: NSButton? = nil) {
         self.anchor = anchor
@@ -371,7 +390,8 @@ final class MenuBarPopover: NSObject, NSPopoverDelegate {
         switch gate.actionForButtonClick(
             isPopoverShown: popover.isShown,
             isSecondaryClick: false,
-            eventNumber: eventNumber
+            eventNumber: eventNumber,
+            timestamp: now()
         ) {
         case .closePopover:
             close()
@@ -445,7 +465,7 @@ final class MenuBarPopover: NSObject, NSPopoverDelegate {
         return (button.minX...button.maxX).contains(point.x) && (bottom...top).contains(point.y)
     }
 
-    private func isMouseDownOnAnchor(_ event: NSEvent?) -> Bool {
+    private func isMouseDownEventOnAnchor(_ event: NSEvent?) -> Bool {
         guard let event,
               event.type == .leftMouseDown || event.type == .rightMouseDown
         else { return false }
@@ -457,16 +477,34 @@ final class MenuBarPopover: NSObject, NSPopoverDelegate {
         return isPointInAnchorColumn(screenPoint)
     }
 
+    private func isPressingAnchor(_ event: NSEvent?) -> Bool {
+        if isMouseDownEventOnAnchor(event) {
+            return true
+        }
+        // When FanMac is active, clicking the status bar icon can trigger
+        // transient dismissal via app deactivation (NSApp.currentEvent is
+        // .appKitDefined, nil, or a stale event from clicking inside the
+        // popover) while the mouse button is physically down in the status
+        // item's column.
+        return pressedMouseButtons() != 0 && isPointInAnchorColumn(mouseLocation())
+    }
+
     func popoverShouldClose(_ popover: NSPopover) -> Bool {
         if isClosingProgrammatically { return true }
-        return gate.shouldAllowTransientClose(isMouseDownOnStatusButton: isMouseDownOnAnchor(NSApp.currentEvent))
+        return gate.shouldAllowTransientClose(isMouseDownOnStatusButton: isPressingAnchor(NSApp.currentEvent))
     }
 
     func popoverDidClose(_ notification: Notification) {
-        if !isClosingProgrammatically, isMouseDownOnAnchor(NSApp.currentEvent) {
+        let event = NSApp.currentEvent
+        if !isClosingProgrammatically, isPressingAnchor(event) {
+            // Only bind to eventNumber when NSApp.currentEvent itself is the
+            // anchor mouse-down; otherwise a stale mouse event (e.g. mouseUp
+            // from clicking inside the popover) would record the wrong number.
+            let eventNumber = isMouseDownEventOnAnchor(event) ? Self.mouseEventNumber(from: event) : nil
             gate.recordDidClose(
                 isMouseDownOnStatusButton: true,
-                eventNumber: NSApp.currentEvent?.eventNumber
+                eventNumber: eventNumber,
+                timestamp: now()
             )
         }
         anchor?.highlight(false)
@@ -506,34 +544,55 @@ nonisolated struct StatusBarPopoverGate {
         case ignoreAlreadyDismissed
     }
 
+    static let fallbackSuppressionWindow: TimeInterval = 0.4
+
     private(set) var dismissedButtonEventNumber: Int?
+    private(set) var dismissedWithoutEventNumberAt: TimeInterval?
 
     mutating func reset() {
         dismissedButtonEventNumber = nil
+        dismissedWithoutEventNumberAt = nil
     }
 
     func shouldAllowTransientClose(isMouseDownOnStatusButton: Bool) -> Bool {
         !isMouseDownOnStatusButton
     }
 
-    mutating func recordDidClose(isMouseDownOnStatusButton: Bool, eventNumber: Int?) {
-        if isMouseDownOnStatusButton, let eventNumber {
+    mutating func recordDidClose(
+        isMouseDownOnStatusButton: Bool,
+        eventNumber: Int?,
+        timestamp: TimeInterval = 0
+    ) {
+        guard isMouseDownOnStatusButton else { return }
+        if let eventNumber {
             dismissedButtonEventNumber = eventNumber
+            dismissedWithoutEventNumberAt = nil
+        } else {
+            dismissedButtonEventNumber = nil
+            dismissedWithoutEventNumberAt = timestamp
         }
     }
 
     mutating func actionForButtonClick(
         isPopoverShown: Bool,
         isSecondaryClick: Bool,
-        eventNumber: Int?
+        eventNumber: Int?,
+        timestamp: TimeInterval = 0
     ) -> ButtonAction {
         if isSecondaryClick {
-            dismissedButtonEventNumber = nil
+            reset()
             return .showMenu
         }
         if let dismissed = dismissedButtonEventNumber {
             dismissedButtonEventNumber = nil
+            dismissedWithoutEventNumberAt = nil
             if let eventNumber, eventNumber == dismissed {
+                return .ignoreAlreadyDismissed
+            }
+        } else if let dismissedAt = dismissedWithoutEventNumberAt {
+            dismissedWithoutEventNumberAt = nil
+            let elapsed = timestamp - dismissedAt
+            if !isPopoverShown, elapsed >= 0, elapsed <= Self.fallbackSuppressionWindow {
                 return .ignoreAlreadyDismissed
             }
         }
